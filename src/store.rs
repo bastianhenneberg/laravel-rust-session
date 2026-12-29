@@ -11,12 +11,18 @@ use std::time::Duration;
 use laravel::config::session::Session as SessionConfig;
 use laravel::context::Context;
 use laravel::crypt;
-use laravel::db::{self, Builder, Condition, Connection, DatabaseManager, Driver, Expr, Value, Values, col, values};
+use laravel::db::{
+    self, Builder, Condition, Connection, DatabaseError, DatabaseManager, Driver, ErrorKind, Expr, Value, Values, col,
+    values,
+};
 use laravel::session::{Identity, SessionStore, Write};
 use laravel::time::Timestamp;
 use serde_json::{Map, Value as Json};
 
 use crate::merge::{AUTH, merge};
+
+/// How often a change is stored anew when the database ends its transaction to resolve a deadlock.
+const ATTEMPTS: u32 = 3;
 
 /// Keeps each session in a row of the framework's `sessions` table.
 #[derive(Debug)]
@@ -72,13 +78,17 @@ impl DatabaseStore {
     async fn change(&self, id: &str, read: &str, payload: String, identity: &Identity) -> laravel::Result<()> {
         let unchanged = col("id").eq(id) & self.holds(read)?;
         let row = replacing(payload.clone(), identity).set("user_id", account(identity));
-        if self.sessions()?.filter(unchanged).update(row).await? > 0 {
-            return Ok(());
+        match self.sessions()?.filter(unchanged).update(row).await {
+            Ok(0) => {}
+            Ok(_) => return Ok(()),
+            // MySQL and MariaDB may end this statement for the clean-up of expired sessions: the transaction tries anew...
+            Err(error) if is_deadlock(&error) => {}
+            Err(error) => return Err(error),
         }
 
         let (read, mine) = (self.decode(read), self.decode(&payload));
         self.connection()?
-            .transaction(async |_| {
+            .transaction_with_attempts(ATTEMPTS, async |_| {
                 let session = self.sessions()?.filter(col("id").eq(id));
                 let stored: Option<String> = session.clone().lock_for_update().value("payload").await?;
                 let Some(stored) = stored else {
@@ -198,6 +208,13 @@ impl SessionStore for DatabaseStore {
 
         Ok(())
     }
+}
+
+fn is_deadlock(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|error| error.kind == ErrorKind::Deadlock)
 }
 
 /// The columns every change of a session's values writes.
