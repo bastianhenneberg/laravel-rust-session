@@ -184,6 +184,12 @@ fn routes<Id: KnownId>(route: &mut Router) {
             session.id()
         },
     );
+    route.post("/nothing", |session: Session| async move { session.id() });
+    // As the framework authorizes a private broadcast channel.
+    route.post("/keep-flash", |session: Session| async move {
+        session.reflash();
+        session.id()
+    });
     route.post(
         "/forget",
         |session: Session, Json(keys): Json<Vec<String>>| async move {
@@ -197,7 +203,6 @@ fn routes<Id: KnownId>(route: &mut Router) {
         session.regenerate()?;
         Ok::<_, laravel::Error>(session.id())
     });
-    route.post("/nothing", |session: Session| async move { session.id() });
     route.post("/login", |auth: Auth<User<Id>>, session: Session| async move {
         auth.login(&User(Id::known())).await?;
         Ok::<_, laravel::Error>(session.id())
@@ -210,6 +215,17 @@ fn routes<Id: KnownId>(route: &mut Router) {
         auth.update_password(&"new-password".into()).await?;
         Ok::<_, laravel::Error>(session.id())
     });
+}
+
+/// The message `/flash` left for the next page, as each of the next `pages` pages shows it.
+pub async fn messages(app: &Application, session: &TestResponse, pages: usize) -> Vec<Value> {
+    let mut shown = Vec::new();
+    for _ in 0..pages {
+        let page = app.get("/session").with_cookies_from(session).await;
+        shown.push(page.assert_ok().json()["values"]["message"].clone());
+    }
+
+    shown
 }
 
 /// A session's row as it is in the table now.
