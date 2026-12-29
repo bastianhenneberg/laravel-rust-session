@@ -5,7 +5,7 @@ crate is meant to be read and reused by others, so it is held to library standar
 
 ## Layout
 
-- The crate is the repository root: `src/lib.rs` is the service provider, `src/store.rs` the driver,
+- The crate is the repository root: `src/lib.rs` is the service provider, `src/store.rs` the driver, `src/merge.rs`
   how two changes of one session become one.
 - `tests/session/`: the driver in an application, one test crate; `app.rs` is the application, with the middleware
   that holds a request while another one runs. `tests/migrations/` are its tables.

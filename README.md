@@ -18,7 +18,8 @@ and leaves "Saved" for the next page; a request that began before and ends after
 broadcast channel, writes the session back as it was, and the message is gone. With this driver:
 
 - **A request that changed nothing overwrites nothing.** It only keeps the session alive.
-- **Two changes at once are both kept**, value by value. Each message is shown once.
+- **Two changes at once are both kept**, value by value. A message left while a page shows another
+  one is shown on the next page.
 - **An ended session stays ended.** Signing out, a new session ID, a new password or a deleted row count at once, for
   requests in flight too.
 - **Who is signed in is never mixed**: the account and its password's fingerprint come whole from one request.

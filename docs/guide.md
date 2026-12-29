@@ -54,13 +54,15 @@ The session a request ends with is compared with the one it read, for each name 
 - What Inertia leaves for the next page, such as `inertia.flash_data` and `inertia.errors`, counts by these names.
 - Messages for the next page stay for exactly one more page, whichever request left them.
 - Who is signed in, `_auth`, is one value. The account and the fingerprint of its password come from the same request,
-  and one that signs the session out counts over one that changed the account.
+  and signing out counts over a change of the account, whichever of the two is stored first.
 
 # What it costs
 
 One statement reads the session and one stores it, as with the framework's driver. For a request that changed nothing,
 the second one no longer sends the values. When two changes meet, the later request reads the row again under a lock and
-stores the result, in a transaction of its own: two statements more, and only on that row.
+stores the result, in a transaction of its own: two statements more, and only on that row. When MySQL or MariaDB ends a
+change to resolve a deadlock, such as with the clean-up of expired sessions, the driver stores it anew, up to three
+times in that transaction.
 
 # Sessions end as before
 
@@ -78,7 +80,14 @@ What a session holds is kept in memory while its request runs. It never reaches 
   whose session has ended. No session driver sees the cookie. The browser is signed out, never signed in to an ended
   session.
 - **A new session ID starts from what its own request read.** What another request stored under the old ID in the
-  meantime ends with it.
+  meantime ends with it. That holds for the end of the session too: a request that takes a new ID while the old session
+  is deleted, by an administrator or by signing out other devices, still stores the new one, as with the framework's
+  driver.
+- **Names below one name count together**, except Inertia's. Of two changes below `cart`, such as `cart.items` and
+  `cart.coupon`, the later request's `cart` stays, and what the other one stored there is lost, a message flashed as
+  `cart.status` included.
+- **The same message twice.** When a request leaves the very message it read, while another one shows it, the message
+  counts as unchanged and isn't shown again.
 - **Previous keys.** A request that changed nothing leaves the payload encrypted with the key it was written with. After
   you replace `APP_KEY`, keep the old one in `APP_PREVIOUS_KEYS` for at least as long as an open page may go on without
   changing its session.

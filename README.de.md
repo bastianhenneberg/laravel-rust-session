@@ -19,7 +19,8 @@ die Freigabe eines Broadcast-Kanals, schreibt die Sitzung zurück, wie sie war, 
 Treiber gilt:
 
 - **Eine Anfrage, die nichts geändert hat, überschreibt nichts.** Sie hält die Sitzung nur am Leben.
-- **Zwei Änderungen zugleich bleiben beide erhalten**, Wert für Wert. Jede Meldung erscheint einmal.
+- **Zwei Änderungen zugleich bleiben beide erhalten**, Wert für Wert. Eine Meldung, die abgelegt wird, während
+  eine Seite eine andere zeigt, erscheint auf der nächsten Seite.
 - **Eine beendete Sitzung bleibt beendet.** Abmelden, eine neue Sitzungs-ID, ein neues Passwort oder eine gelöschte
   Zeile gelten sofort, auch für Anfragen, die gerade laufen.
 - **Wer angemeldet ist, wird nie gemischt**: Konto und Fingerabdruck des Passworts kommen ganz aus einer Anfrage.
