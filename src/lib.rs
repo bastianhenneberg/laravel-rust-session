@@ -7,6 +7,7 @@
 mod cookie;
 mod merge;
 mod next_page;
+mod replaced;
 mod store;
 
 // The README's examples run as doctests of their own; both READMEs show the same code, checked by tests/readme.rs.

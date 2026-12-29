@@ -23,12 +23,13 @@ broadcast channel, writes the session back as it was, and the message is gone. W
 - **An ended session stays ended.** Signing out, a new session ID, a new password or a deleted row count at once, for
   requests in flight too.
 - **A late answer signs nobody out.** When a request ends after the browser got a new session ID, by signing in or
-  confirming a password, its answer doesn't take the cookie back to the old one.
+  confirming a password, its answer doesn't take the cookie back to the old one. Nor does that of a request that arrives
+  with the old ID within a minute.
 - **A message waits for its page.** A request in the background that answers without one no longer uses up what Inertia
   or a failed validation left for the next page.
 - **Who is signed in is never mixed**: the account and its password's fingerprint come whole from one request.
 - **No statement more** than the framework's driver, one to read and one to store, unless two changes meet
-  or the session ended meanwhile.
+  or the session ended meanwhile. A new session ID writes one entry to the cache.
 - **PostgreSQL, MySQL, MariaDB and SQLite**, with and without `SESSION_ENCRYPT`.
 
 The driver uses the framework's `sessions` table and configuration as they are.

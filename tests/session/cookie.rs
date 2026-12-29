@@ -23,20 +23,20 @@ fn session_cookie(app: &Application, answer: &TestResponse) -> Option<String> {
     answer.cookie(&app.config().session.cookie)
 }
 
-fn assert_sets_no_session(app: &Application, answer: &TestResponse) {
+pub fn assert_sets_no_session(app: &Application, answer: &TestResponse) {
     answer.assert_ok().assert_cookie_missing(XSRF);
     assert_eq!(session_cookie(app, answer), None);
 }
 
 /// Expects the answer to set the cookie to the session `id`, which is stored.
-async fn assert_sets_session(app: &Application, answer: &TestResponse, id: &str) {
+pub async fn assert_sets_session(app: &Application, answer: &TestResponse, id: &str) {
     answer.assert_ok().assert_cookie_present(XSRF);
     assert_eq!(session_cookie(app, answer).as_deref(), Some(id));
     assert!(row(id).await.is_some(), "the session is stored");
 }
 
 /// The session a browser is in once it has received `answers`, one after the other.
-async fn session_after(app: &Application, answers: [&TestResponse; 2]) -> Value {
+pub async fn session_after(app: &Application, answers: [&TestResponse; 2]) -> Value {
     let page = answers
         .into_iter()
         .fold(app.get("/session"), TestRequest::with_cookies_from);

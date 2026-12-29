@@ -18,9 +18,13 @@ All notable changes to this project are documented here. The format follows
 - A request that began before somebody signed in or confirmed a password, and answered after it, set the session's
   cookie back to the ended session and signed the browser out. Its answer now goes without the session's cookie and
   without the `XSRF-TOKEN` cookie.
+- A request that the browser sent with the ID before, and that arrived after the change, signed the browser out as well.
+  The driver now remembers a hash of the replaced ID in the default cache for one minute, and the answer to such a
+  request goes without both cookies. The ID opens nothing. A cache that is down is reported and stops nobody.
 
-There is nothing to do. `SessionServiceProvider` now also adds a global middleware. A request that changed nothing and
-finds no row to renew costs one statement more, to tell whether the session ended.
+There is nothing to do. `SessionServiceProvider` now also adds a global middleware and one to `web` and `api`. A request
+that changed nothing and finds no row to renew costs one statement more, to tell whether the session ended. A new
+session ID writes one entry to the cache, and a request whose session isn't found reads it once.
 
 ## 0.1.0 – 2026-12-29
 

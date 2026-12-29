@@ -25,11 +25,13 @@ Treiber gilt:
   Zeile gelten sofort, auch für Anfragen, die gerade laufen.
 - **Eine späte Antwort meldet niemanden ab.** Endet eine Anfrage, nachdem der Browser beim Anmelden oder Bestätigen des
   Passworts eine neue Sitzungs-ID bekommen hat, setzt ihre Antwort das Cookie nicht auf die alte zurück.
+  Das gilt auch für eine Anfrage, die binnen einer Minute noch mit der alten ID ankommt.
 - **Eine Meldung wartet auf ihre Seite.** Eine Anfrage im Hintergrund, die ohne Seite antwortet, verbraucht nicht mehr,
   was Inertia oder eine fehlgeschlagene Prüfung für die nächste Seite abgelegt hat.
 - **Wer angemeldet ist, wird nie gemischt**: Konto und Fingerabdruck des Passworts kommen ganz aus einer Anfrage.
 - **Keine Abfrage mehr** als beim Treiber des Frameworks, eine zum Lesen und eine zum Ablegen, solange nicht zwei
-  Änderungen aufeinandertreffen oder die Sitzung inzwischen beendet ist.
+  Änderungen aufeinandertreffen oder die Sitzung inzwischen beendet ist. Eine neue Sitzungs-ID schreibt einen
+  Eintrag in den Cache.
 - **PostgreSQL, MySQL, MariaDB und SQLite**, mit und ohne `SESSION_ENCRYPT`.
 
 Der Treiber nutzt Tabelle `sessions` und Konfiguration des Frameworks, wie sie sind.

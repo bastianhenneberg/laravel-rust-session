@@ -67,6 +67,12 @@ request began before somebody signed in or confirmed a password, and answers aft
 to the old ID, whose session has ended. So an answer goes without both cookies when its request kept the session ID it
 came with and finds that session gone at the end. The browser keeps the newer cookies of the other answer.
 
+A request can also arrive with the old ID after the change, when the browser sent it before it received the new one. The
+driver keeps a SHA-256 hash of each ID its own browser replaced in the default cache, for one minute. A request that
+comes with such an ID is a guest like any other with an ended session, but its answer goes without both cookies and its
+session isn't stored, unless it signs in or gives the session a new ID itself. The hash opens nothing. When the cache
+fails or doesn't answer within a second, the driver reports it and goes on without.
+
 Every other answer sets them as before: the first visit, signing in and out, a new session ID, a session that expired and
 a browser that is remembered. When nothing replaced the session, such as after an administrator deleted it, the browser
 keeps the ID it has, which opens nothing, and the next request starts a new session.
@@ -102,22 +108,28 @@ row that already held the same time, address and browser, as with `DB_TIME_PRECI
 statement that stores or ends a session to resolve a deadlock, such as with the clean-up of expired sessions, the driver
 tries again.
 
+A request that gives a stored session a new ID, or ends it, writes one entry to the cache. A request whose session isn't
+found reads the cache once. No other request asks it.
+
 # Sessions end as before
 
 The driver follows the framework and the
 [OWASP Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html):
 a session ends on the server. Signing out, a new session ID and a new password delete rows, and only a new session ever
-inserts one. A request that was running at the time finds its row gone and stores nothing.
+inserts one. An ID that was replaced opens nothing from that moment on, without a grace period. A request that was
+running at the time finds its row gone and stores nothing.
 
 What a session holds is kept in memory while its request runs. It never reaches a log, an error or a queued job.
 
 # Limits
 
-- **A request that arrives with the old cookie can sign a browser out.** One the browser sent before it received the new
-  session ID, and that arrives after the old session has ended, looks like one with an expired session: it gets a new
-  session, and its cookie can replace the one of the session signed in to. The same happens to a request that read the
-  session before the account's password changed and looks up the account after it. The browser is signed out, never
+- **The ID before is remembered for a minute, in the cache.** A request that takes longer to arrive, or a cache that is
+  down, `discard` or kept by each process for itself (`memory`), leaves it as without the package: the request gets a
+  guest's session, whose cookie can replace the one of the session signed in to. The same happens to a request that read
+  the session before the account's password changed and looks up the account after it. The browser is signed out, never
   signed in to an ended session.
+- **A browser that lost the answer with its new ID** starts over as a guest whose session isn't kept for up to a minute.
+  It can sign in, with a second factor as well, but a message such as "wrong password" isn't shown until then.
 - **Answers can overtake each other.** When a request stores its session just before another one ends it, both answers
   set the cookie, and the one that reaches the browser last counts.
 - **A new session ID starts from what its own request read.** What another request stored under the old ID in the

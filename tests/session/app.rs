@@ -233,6 +233,22 @@ fn routes<Id: KnownId>(route: &mut Router) {
         auth.login(&User(Id::known())).remember(true).await?;
         Ok::<_, laravel::Error>(session.id())
     });
+    // As an application asks for a second factor: the session remembers who gave the password, and signs nobody in yet.
+    route.post("/login/first-step", |session: Session| async move {
+        session.put("password_given", true);
+        session.regenerate()?;
+        Ok::<_, laravel::Error>(session.id())
+    });
+    route.post(
+        "/login/second-step",
+        |auth: Auth<User<Id>>, session: Session| async move {
+            if session.pull::<bool>("password_given") != Some(true) {
+                return Err(laravel::abort(403));
+            }
+            auth.login(&User(Id::known())).await?;
+            Ok(session.id())
+        },
+    );
     route.get("/account", |auth: Auth<User<Id>>, session: Session| async move {
         let account = auth.user().await?.map(|user| user.auth_id());
         Ok::<_, laravel::Error>(Json(json!({ "id": session.id(), "account": account })))

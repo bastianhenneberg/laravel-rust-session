@@ -22,6 +22,7 @@ use serde_json::{Map, Value as Json};
 
 use crate::cookie::SessionEnded;
 use crate::merge::{AUTH, merge};
+use crate::replaced::{self, CameLate};
 
 /// How often a session is stored or ended when the database picks the statement to resolve a deadlock.
 const ATTEMPTS: u32 = 5;
@@ -168,6 +169,11 @@ impl SessionStore for DatabaseStore {
         if let Some(seen) = Seen::of(id).await {
             seen.remember(payload.clone());
         }
+        if payload.is_none()
+            && let Some(late) = CameLate::in_this_request().await
+        {
+            late.set(replaced::is_replaced(id).await);
+        }
 
         Ok(payload)
     }
@@ -181,6 +187,15 @@ impl SessionStore for DatabaseStore {
         write: Write,
     ) -> laravel::Result<()> {
         if write == Write::New {
+            // The browser has another session by now, and this one would take its place...
+            if identity.user_id().is_none()
+                && CameLate::in_this_request().await.is_some_and(|late| late.get())
+                && let Some(ended) = SessionEnded::in_this_request().await
+            {
+                ended.set();
+                return Ok(());
+            }
+
             return self.create(id, payload, identity).await;
         }
 
@@ -201,6 +216,14 @@ impl SessionStore for DatabaseStore {
     }
 
     async fn destroy(&self, id: &str) -> laravel::Result<()> {
+        if Seen::of(id).await.is_some_and(|seen| seen.is_some()) {
+            // Before the row goes, so that no request finds neither...
+            replaced::remember(id).await;
+        } else if let Some(late) = CameLate::in_this_request().await {
+            // The guest took a new ID, as before the second step of signing in, and needs its cookie...
+            late.set(false);
+        }
+
         let session = self.sessions()?.filter(col("id").eq(id));
 
         through_deadlocks(|| session.delete()).await?;
@@ -283,6 +306,10 @@ impl Seen {
 
     fn remember(&self, payload: Option<String>) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = payload;
+    }
+
+    fn is_some(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
     fn take(&self) -> Option<String> {
