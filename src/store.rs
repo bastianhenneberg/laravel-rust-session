@@ -278,9 +278,56 @@ fn idle_since(lifetime: Duration) -> Timestamp {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use laravel::testing::prelude::*;
 
     use super::*;
+
+    const TABLE: &str = "overwritten_sessions";
+
+    fn application() -> Application {
+        Application::configure()
+            .for_testing(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+            .with_envs([("SESSION_TABLE", TABLE), ("CACHE_STORE", "memory")])
+            .create()
+    }
+
+    #[laravel::test(app = application)]
+    async fn a_session_nobody_read_is_overwritten_but_never_revived(app: Application) -> laravel::Result<()> {
+        let database = app.resolve::<DatabaseManager>().await;
+        let connection = database.default_connection()?;
+        connection.schema().drop_if_exists(TABLE).await?;
+        connection
+            .schema()
+            .create(TABLE, |table| {
+                table.string("id").primary();
+                table.big_integer("user_id").nullable();
+                table.string("ip_address").length(45).nullable();
+                table.text("user_agent").nullable();
+                table.long_text("payload");
+                table.timestamp("last_activity");
+            })
+            .await?;
+        let store = DatabaseStore::new(database.clone().into(), &app.config().session);
+        let hour = Duration::from_secs(3600);
+        let write = |payload: &str, write| {
+            let payload = payload.to_owned();
+            let store = &store;
+            async move { store.write("abc", payload, hour, &Identity::default(), write).await }
+        };
+
+        // Not through the store, which would remember what it read...
+        let stored = || connection.table(TABLE).value::<Option<String>>("payload");
+
+        write("first", Write::New).await?;
+        write("second", Write::Existing).await?;
+        assert_eq!(stored().await?.flatten().as_deref(), Some("second"));
+
+        store.destroy("abc").await?;
+        write("third", Write::Existing).await?;
+        assert_eq!(stored().await?, None);
+
+        connection.schema().drop_if_exists(TABLE).await
+    }
 
     #[test]
     fn an_account_id_keeps_its_kind() {
