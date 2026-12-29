@@ -5,12 +5,18 @@
 //! between the change and the page it leads to, and used up the message nobody had seen.
 
 use laravel::http::header::CONTENT_TYPE;
-use laravel::http::{Middleware, Next, Request, Response};
+use laravel::http::{Middleware, Next, Request, Response, StatusCode};
 use laravel::session::Session;
 use serde_json::Value;
 
+use crate::merge::AUTH;
+
 /// Where Inertia leaves its messages and errors for the next page.
 const INERTIA: [&str; 2] = ["inertia.flash_data", "inertia.errors"];
+
+/// Lies beside them while the request runs. Whatever empties the session takes it away too, and not every way to do so
+/// gives the session a new ID.
+const UNTOUCHED: &str = "inertia.laravel_rust_session_untouched";
 
 /// Where validation leaves its errors for the next page, by the names of the framework's flash data.
 const ERRORS: &str = "errors";
@@ -37,7 +43,9 @@ impl Middleware for KeepForNextPage {
         let waiting = Waiting::in_session(&session);
         let response = next.run(request).await;
 
-        if !leads_to_a_page(&response) {
+        if leads_to_a_page(&response) {
+            session.forget(UNTOUCHED);
+        } else {
             waiting.put_back(&session);
         }
 
@@ -53,41 +61,51 @@ fn leads_to_a_page(response: &Response) -> bool {
         .get(CONTENT_TYPE)
         .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
 
-    is_html || response.status().is_redirection()
+    is_html || (response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED)
 }
 
 /// What a request finds in its session for the next page.
 struct Waiting {
     id: String,
+    account: Option<Value>,
     inertia: [Option<Value>; 2],
-    has_errors: bool,
+    errors: Option<Value>,
 }
 
 impl Waiting {
     fn in_session(session: &Session) -> Self {
         let ending: Vec<String> = session.get(ENDING).unwrap_or_default();
+        let inertia = INERTIA.map(|name| session.get(name));
+        if inertia.iter().any(Option::is_some) {
+            session.put(UNTOUCHED, true);
+        }
 
         Self {
             id: session.id(),
-            inertia: INERTIA.map(|name| session.get(name)),
-            has_errors: ending.iter().any(|name| name == ERRORS),
+            account: session.get(AUTH),
+            inertia,
+            errors: session.get(ERRORS).filter(|_| ending.iter().any(|name| name == ERRORS)),
         }
     }
 
-    /// Leaves what the request itself left for the next page alone, and a session it signed in or out.
+    /// Puts it back unless the request emptied the session or changed who is signed in: the next page may be another
+    /// person's. What the request itself left for that page stays.
     fn put_back(self, session: &Session) {
-        if session.id() != self.id {
+        let is_untouched = session.pull(UNTOUCHED) == Some(true);
+        if session.id() != self.id || session.get(AUTH) != self.account {
             return;
         }
 
-        for (name, value) in INERTIA.into_iter().zip(self.inertia) {
-            if let Some(value) = value
-                && !session.has(name)
-            {
-                session.put(name, value);
+        if is_untouched {
+            for (name, value) in INERTIA.into_iter().zip(self.inertia) {
+                if let Some(value) = value
+                    && !session.has(name)
+                {
+                    session.put(name, value);
+                }
             }
         }
-        if self.has_errors && session.has(ERRORS) {
+        if self.errors.is_some() && session.get(ERRORS) == self.errors {
             session.keep([ERRORS]);
         }
     }

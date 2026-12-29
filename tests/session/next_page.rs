@@ -1,7 +1,9 @@
 //! A message for the next page waits for it, whatever answers without a page in between. With the real Inertia, which
 //! drops what waits after every answer that is no page.
 
+use laravel::axum::extract::Path;
 use laravel::crypt;
+
 use laravel::inertia::{self, Inertia, RootPage, ValidationErrors, props};
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
@@ -57,6 +59,35 @@ fn pages() -> laravel::foundation::ApplicationBuilder {
                     inertia.with_errors(ValidationErrors::new().with("name", "Taken."));
                     "refused"
                 });
+                // Each of them empties the session or signs out, some with the session's ID kept.
+                route.post("/empty/{and}", |session: Session, Path(and): Path<String>| async move {
+                    session.flush();
+                    match and.as_str() {
+                        "flash" => session.flash("status", "Emptied."),
+                        "now" => session.now("status", "Emptied."),
+                        "errors" => session.now("errors", json!({ "name": ["Refused."] })),
+                        "reflash" => session.reflash(),
+                        "keep" => session.keep(["status"]),
+                        "message" => inertia::flash("status", "Emptied.")?,
+                        _ => {}
+                    }
+                    Ok::<_, laravel::Error>("emptied")
+                });
+                route.post("/invalidate", |session: Session| async move {
+                    session.invalidate()?;
+                    Ok::<_, laravel::Error>("emptied")
+                });
+                route.post("/sign-in/other", |session: Session| async move {
+                    session.put("_auth.web", json!({ "id": 8, "fingerprint": "" }));
+                    "signed in"
+                });
+                route.post("/forget/one-by-one", |session: Session| async move {
+                    for name in session.all().keys() {
+                        session.forget(name);
+                    }
+                    "emptied"
+                });
+                route.get("/unchanged", async || StatusCode::NOT_MODIFIED);
                 route.get("/unread", async || Json(json!({ "unread": 1 })));
                 route.get("/away", async || Redirect::to("/home"));
                 route.get("/html", async || Html::raw("<p>A page</p>"));
@@ -98,6 +129,7 @@ async fn assert_kept_by_requests_without_a_page(app: Application) {
         (app.get("/unread"), 200),
         // As Echo asks for a private channel.
         (app.post("/keep-flash"), 200),
+        (app.get("/unchanged"), 304),
         (app.get("/forbidden").header("accept", "application/json"), 403),
         (app.post("/put").json(json!({ "name": "Taylor" })), 200),
     ];
@@ -286,6 +318,110 @@ async fn a_message_ends_with_the_session_it_was_left_in(app: Application) {
 
     assert!(!stored(&logout.text()).await.to_string().contains("Saved."));
     assert_eq!(page(&app, &logout).await.0, Value::Null);
+}
+
+/// Every way to empty a session or to change who is signed in. Many keep the session's ID, and the next person at this
+/// browser signs in to it.
+#[laravel::test(app = with_pages)]
+async fn a_message_ends_when_the_session_is_emptied_or_changes_hands(app: Application) {
+    let emptying = [
+        "/empty/only",
+        "/empty/flash",
+        "/empty/now",
+        "/empty/reflash",
+        "/empty/keep",
+        "/empty/message",
+        "/forget/one-by-one",
+        "/invalidate",
+        "/logout",
+    ];
+    let changing_hands = ["/sign-in/other", "/password", "/login", "/login/first-step"];
+
+    for path in emptying {
+        assert_ends_the_message(&app, "/nothing", app.post(path), path).await;
+        assert_ends_the_message(&app, "/login", app.post(path), path).await;
+    }
+    for path in changing_hands {
+        assert_ends_the_message(&app, "/login", app.post(path), path).await;
+    }
+    for names in [json!(["_auth"]), json!(["_auth.web"]), json!(["inertia"])] {
+        let forget = app.post("/forget").json(names.clone());
+        assert_ends_the_message(&app, "/login", forget, &names.to_string()).await;
+    }
+}
+
+async fn assert_ends_the_message(app: &Application, start: &str, request: TestRequest, what: &str) {
+    let session = app.post(start).await;
+    save(app, &session).await.assert_redirect();
+
+    let answer = request.with_cookies_from(&session).await;
+    answer.assert_ok();
+
+    for browser in [&session, &answer] {
+        assert_eq!(page(app, browser).await.0, Value::Null, "{what} after {start}");
+    }
+}
+
+/// The errors of a form end with the session's content as well, even when the request shows errors of its own.
+#[laravel::test(app = with_pages)]
+async fn errors_of_a_form_end_when_the_session_is_emptied(app: Application) {
+    for path in ["/empty/only", "/empty/errors"] {
+        let session = app.post("/nothing").await;
+        app.post("/invalid").with_cookies_from(&session).await.assert_redirect();
+
+        app.post(path).with_cookies_from(&session).await.assert_ok();
+
+        assert_eq!(stored(&session.text()).await["errors"], Value::Null, "{path}");
+        assert_eq!(page(&app, &session).await.1, json!({}), "{path}");
+    }
+}
+
+/// Neither a page nor a request in the background leaves anything of the package's own in the session.
+#[laravel::test(app = with_pages)]
+async fn the_session_holds_only_what_the_application_left(app: Application) {
+    for path in ["/away", "/html", "/unread"] {
+        let session = app.post("/nothing").await;
+        save(&app, &session).await.assert_redirect();
+        app.get(path).with_cookies_from(&session).await;
+
+        let session = stored(&session.text()).await;
+        let left: Vec<&String> = session["inertia"]
+            .as_object()
+            .into_iter()
+            .flat_map(|left| left.keys())
+            .collect();
+        assert!(left.iter().all(|name| *name == "flash_data"), "{path}: {left:?}");
+    }
+}
+
+/// The account's password changed elsewhere, or the account is gone: asking who is signed in ends the session.
+#[laravel::test(app = with_pages)]
+async fn a_message_ends_with_an_account_that_is_no_longer_signed_in(app: Application) {
+    let login = app.post("/login").await;
+    let stale = json!({ "_auth.web": { "id": 7, "fingerprint": "of the password before" } });
+    app.post("/put").with_cookies_from(&login).json(stale).await.assert_ok();
+    save(&app, &login).await.assert_redirect();
+
+    let answer = app.get("/account").with_cookies_from(&login).await;
+
+    answer.assert_json_path("account", Value::Null);
+    for browser in [&login, &answer] {
+        assert_eq!(page(&app, browser).await.0, Value::Null);
+    }
+}
+
+/// The session is emptied while a request in the background runs that found the message.
+#[laravel::test(app = with_pages)]
+async fn a_message_stays_gone_when_the_session_is_emptied_meanwhile(app: Application) {
+    for background in [app.get("/unread"), app.post("/put").json(json!({ "name": "Taylor" }))] {
+        let login = app.post("/login").await;
+        save(&app, &login).await.assert_redirect();
+
+        let empty = app.post("/empty/only").with_cookies_from(&login);
+        overlapping(&app, background.with_cookies_from(&login), empty).await;
+
+        assert_eq!(page(&app, &login).await.0, Value::Null);
+    }
 }
 
 #[laravel::test(app = in_memory)]

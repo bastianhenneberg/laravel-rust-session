@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows
 - Messages and errors for the next page now wait for a page: `inertia.flash_data`, `inertia.errors` and the errors of a
   failed validation. The framework drops them after the next request, even one in the background that shows no page, so
   a message could be lost between a change and the page it led to. When no page follows, they stay in the session until
-  one does, or until it ends. Other flash data still ends with the next request.
+  one does, or until it ends, is emptied or changes hands. Other flash data still ends with the next request.
 
 ### Fixed
 

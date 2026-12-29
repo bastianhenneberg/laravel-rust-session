@@ -73,9 +73,9 @@ comes with such an ID is a guest like any other with an ended session, but its a
 session isn't stored, unless it signs in or gives the session a new ID itself. The hash opens nothing. When the cache
 fails or doesn't answer within a second, the driver reports it and goes on without.
 
-Every other answer sets them as before: the first visit, signing in and out, a new session ID, a session that expired and
-a browser that is remembered. When nothing replaced the session, such as after an administrator deleted it, the browser
-keeps the ID it has, which opens nothing, and the next request starts a new session.
+Every other answer sets them as before: the first visit, signing in and out, a new session ID, a session that expired
+and a browser that is remembered. When nothing replaced the session, such as after an administrator deleted it, the
+browser keeps the ID it has, which opens nothing, and the next request starts a new session.
 
 # What waits for the next page
 
@@ -89,6 +89,10 @@ request leaves them where they are, and a message of its own replaces the one th
 
 - A message is shown once. When a page shows it while such a request runs, the request doesn't bring it back.
 - When no page follows, the message stays in the session until one does, or until the session ends.
+- It ends when a request empties the session or changes who is signed in, with or without a new session ID, since the
+  next page may be another person's. To take only the messages away, forget `inertia`: a message forgotten by its own
+  name, `inertia.flash_data`, looks as if Inertia had dropped it and is put back.
+- Two pages that a browser loads at the same time both show it, as with the framework's driver.
 - Other flash data ends with the next request, as Laravel has it.
 
 ## Secrets shown once
@@ -129,7 +133,9 @@ What a session holds is kept in memory while its request runs. It never reaches 
   the session before the account's password changed and looks up the account after it. The browser is signed out, never
   signed in to an ended session.
 - **A browser that lost the answer with its new ID** starts over as a guest whose session isn't kept for up to a minute.
-  It can sign in, with a second factor as well, but a message such as "wrong password" isn't shown until then.
+  It can sign in with a password, and a second factor as well, but a message such as "wrong password" isn't shown until
+  then. What keeps something in the guest's session between two requests works only after that minute: a passkey, a
+  sign-in with another service, and the CSRF token of a browser that sends no `Sec-Fetch-Site`, as over plain HTTP.
 - **Answers can overtake each other.** When a request stores its session just before another one ends it, both answers
   set the cookie, and the one that reaches the browser last counts.
 - **A new session ID starts from what its own request read.** What another request stored under the old ID in the
