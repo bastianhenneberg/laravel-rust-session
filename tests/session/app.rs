@@ -62,12 +62,19 @@ fn basic<Id: KnownId>() -> ApplicationBuilder {
             config.session.lottery = Lottery::odds(0, 1);
         })
         .with_middleware(|middleware, _| {
+            middleware.stateful_api();
             middleware.web(|web| {
                 web.append(hold);
+            });
+            middleware.api(|api| {
+                api.append(hold);
             });
         })
         .with_routing(|routing, _| {
             routing.web(routes::<Id>);
+            routing.api(|route| {
+                route.post("/nothing", async || "done");
+            });
         })
         .with_envs([("SESSION_DRIVER", "database"), ("CACHE_STORE", "memory")])
 }
@@ -110,7 +117,7 @@ impl<Id: KnownId> Authenticatable for User<Id> {
     }
 
     fn remember_token(&self) -> Option<&str> {
-        None
+        Some("the-only-remember-token")
     }
 }
 
@@ -199,6 +206,7 @@ fn routes<Id: KnownId>(route: &mut Router) {
         Json(json!({ "message": message, "errors": errors }))
     });
     route.post("/nothing", |session: Session| async move { session.id() });
+    route.post("/theme", async || Response::new("dark").with_cookie(("theme", "dark")));
     // As the framework authorizes a private broadcast channel.
     route.post("/keep-flash", |session: Session| async move {
         session.reflash();
@@ -219,6 +227,20 @@ fn routes<Id: KnownId>(route: &mut Router) {
     });
     route.post("/login", |auth: Auth<User<Id>>, session: Session| async move {
         auth.login(&User(Id::known())).await?;
+        Ok::<_, laravel::Error>(session.id())
+    });
+    route.post("/login/remember", |auth: Auth<User<Id>>, session: Session| async move {
+        auth.login(&User(Id::known())).remember(true).await?;
+        Ok::<_, laravel::Error>(session.id())
+    });
+    route.get("/account", |auth: Auth<User<Id>>, session: Session| async move {
+        let account = auth.user().await?.map(|user| user.auth_id());
+        Ok::<_, laravel::Error>(Json(json!({ "id": session.id(), "account": account })))
+    });
+    // As an application asks for the password again before a change that needs it.
+    route.post("/confirm", |session: Session| async move {
+        session.put("confirmed", true);
+        session.regenerate()?;
         Ok::<_, laravel::Error>(session.id())
     });
     route.post("/logout", |auth: Auth<User<Id>>, session: Session| async move {

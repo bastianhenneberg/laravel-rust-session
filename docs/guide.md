@@ -26,6 +26,8 @@ The provider replaces the driver behind the name `database`. `SESSION_TABLE`, `S
 and `SESSION_ENCRYPT` count as before, stored sessions are read as they are, and everything that asks for the
 `database` driver still finds it. With another driver configured, the provider changes nothing.
 
+It also adds a middleware around the route groups, for [the session's cookie](#the-sessions-cookie).
+
 # What happens to a session
 
 A request reads its session when it starts. What it does to the row when it ends depends on what became of the session
@@ -56,13 +58,26 @@ The session a request ends with is compared with the one it read, for each name 
 - Who is signed in, `_auth`, is one value. The account and the fingerprint of its password come from the same request,
   and signing out counts over a change of the account, whichever of the two is stored first.
 
+# The session's cookie
+
+The framework sends the session's cookie, and the `XSRF-TOKEN` cookie with its CSRF token, with every answer. When a
+request began before somebody signed in or confirmed a password, and answers after it, they would take the browser back
+to the old ID, whose session has ended. So an answer goes without both cookies when its request kept the session ID it
+came with and finds that session gone at the end. The browser keeps the newer cookies of the other answer.
+
+Every other answer sets them as before: the first visit, signing in and out, a new session ID, a session that expired and
+a browser that is remembered. When nothing replaced the session, such as after an administrator deleted it, the browser
+keeps the ID it has, which opens nothing, and the next request starts a new session.
+
 # What it costs
 
 One statement reads the session and one stores it, as with the framework's driver. For a request that changed nothing,
 the second one no longer sends the values. When two changes meet, the later request reads the row again under a lock and
-stores the result, in a transaction of its own: two statements more, and only on that row. When MySQL or MariaDB ends
-the statement that stores or ends a session to resolve a deadlock, such as with the clean-up of expired sessions, the
-driver tries again.
+stores the result, in a transaction of its own: two statements more, and only on that row. When the statement that
+stores an unchanged session counts no row, one more asks whether the session is gone: MySQL and MariaDB don't count a
+row that already held the same time, address and browser, as with `DB_TIME_PRECISION=0`. When MySQL or MariaDB ends the
+statement that stores or ends a session to resolve a deadlock, such as with the clean-up of expired sessions, the driver
+tries again.
 
 # Sessions end as before
 
@@ -75,10 +90,13 @@ What a session holds is kept in memory while its request runs. It never reaches 
 
 # Limits
 
-- **A late answer can sign a browser out.** The framework sends the session's cookie with every answer. When a request
-  began before somebody signed in or confirmed a password, and answers after it, it sets the cookie back to the old ID,
-  whose session has ended. No session driver sees the cookie. The browser is signed out, never signed in to an ended
-  session.
+- **A request that arrives with the old cookie can sign a browser out.** One the browser sent before it received the new
+  session ID, and that arrives after the old session has ended, looks like one with an expired session: it gets a new
+  session, and its cookie can replace the one of the session signed in to. The same happens to a request that read the
+  session before the account's password changed and looks up the account after it. The browser is signed out, never
+  signed in to an ended session.
+- **Answers can overtake each other.** When a request stores its session just before another one ends it, both answers
+  set the cookie, and the one that reaches the browser last counts.
 - **A new session ID starts from what its own request read.** What another request stored under the old ID in the
   meantime ends with it. That holds for the end of the session too: a request that takes a new ID while the old session
   is deleted, by an administrator or by signing out other devices, still stores the new one, as with the framework's

@@ -2,6 +2,7 @@
 
 mod app;
 mod budget;
+mod cookie;
 mod driver;
 mod ending;
 mod merging;

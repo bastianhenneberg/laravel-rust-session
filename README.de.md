@@ -23,9 +23,11 @@ Treiber gilt:
   eine Seite eine andere zeigt, erscheint auf der nächsten Seite.
 - **Eine beendete Sitzung bleibt beendet.** Abmelden, eine neue Sitzungs-ID, ein neues Passwort oder eine gelöschte
   Zeile gelten sofort, auch für Anfragen, die gerade laufen.
+- **Eine späte Antwort meldet niemanden ab.** Endet eine Anfrage, nachdem der Browser beim Anmelden oder Bestätigen des
+  Passworts eine neue Sitzungs-ID bekommen hat, setzt ihre Antwort das Cookie nicht auf die alte zurück.
 - **Wer angemeldet ist, wird nie gemischt**: Konto und Fingerabdruck des Passworts kommen ganz aus einer Anfrage.
 - **Keine Abfrage mehr** als beim Treiber des Frameworks, eine zum Lesen und eine zum Ablegen, solange nicht zwei
-  Änderungen aufeinandertreffen.
+  Änderungen aufeinandertreffen oder die Sitzung inzwischen beendet ist.
 - **PostgreSQL, MySQL, MariaDB und SQLite**, mit und ohne `SESSION_ENCRYPT`.
 
 Der Treiber nutzt Tabelle `sessions` und Konfiguration des Frameworks, wie sie sind.

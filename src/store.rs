@@ -3,7 +3,8 @@
 //! The framework reads a session when a request starts and writes all of it back when the request ends, so a request
 //! that only looked at the session still replaces what another one stored in between. This store remembers what the
 //! request read: a payload the request didn't change is left alone, and a change is stored only over the payload it was
-//! made on. When another request was faster, both changes are merged.
+//! made on. When another request was faster, both changes are merged. When the session is gone by then, the answer goes
+//! without its cookie.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use laravel::session::{Identity, SessionStore, Write};
 use laravel::time::Timestamp;
 use serde_json::{Map, Value as Json};
 
+use crate::cookie::SessionEnded;
 use crate::merge::{AUTH, merge};
 
 /// How often a session is stored or ended when the database picks the statement to resolve a deadlock.
@@ -61,23 +63,31 @@ impl DatabaseStore {
         let replaced = ["user_id", "ip_address", "user_agent", "payload", "last_activity"];
         let sessions = self.sessions()?;
 
-        through_deadlocks(|| sessions.upsert(row.clone(), ["id"], replaced)).await
+        through_deadlocks(|| sessions.upsert(row.clone(), ["id"], replaced)).await?;
+
+        Ok(())
     }
 
-    /// Keeps the session alive without touching what it holds.
-    async fn renew(&self, id: &str, identity: &Identity) -> laravel::Result<()> {
+    /// Keeps the session alive without touching what it holds, and tells whether there still is one.
+    async fn renew(&self, id: &str, identity: &Identity) -> laravel::Result<bool> {
         let session = self.sessions()?.filter(col("id").eq(id));
 
-        through_deadlocks(|| session.update(renewing(identity))).await
+        if through_deadlocks(|| session.update(renewing(identity))).await? > 0 {
+            return Ok(true);
+        }
+
+        // MySQL and MariaDB don't count a row that already held the same time, address and browser...
+        session.use_write_connection().exists().await
     }
 
-    /// Stores what a request made of the payload it `read`. A session that is gone by now stays gone.
-    async fn change(&self, id: &str, read: &str, payload: String, identity: &Identity) -> laravel::Result<()> {
+    /// Stores what a request made of the payload it `read`, and tells whether there still is a session. One that is
+    /// gone by now stays gone.
+    async fn change(&self, id: &str, read: &str, payload: String, identity: &Identity) -> laravel::Result<bool> {
         let unchanged = col("id").eq(id) & self.holds(read)?;
         let row = replacing(payload.clone(), identity).set("user_id", account(identity));
         match self.sessions()?.filter(unchanged).update(row).await {
             Ok(0) => {}
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             // The transaction below stores the change, whether or not another one came first...
             Err(error) if is_deadlock(&error) => {}
             Err(error) => return Err(error),
@@ -89,7 +99,7 @@ impl DatabaseStore {
                 let session = self.sessions()?.filter(col("id").eq(id));
                 let stored: Option<String> = session.clone().lock_for_update().value("payload").await?;
                 let Some(stored) = stored else {
-                    return Ok(());
+                    return Ok(false);
                 };
 
                 let merged = merge(&read, &self.decode(&stored), &mine);
@@ -100,7 +110,7 @@ impl DatabaseStore {
                 }
                 session.update(row).await?;
 
-                Ok(())
+                Ok(true)
             })
             .await
     }
@@ -118,7 +128,9 @@ impl DatabaseStore {
         let session = self.sessions()?.filter(col("id").eq(id));
         let row = replacing(payload, identity).set("user_id", account(identity));
 
-        through_deadlocks(|| session.update(row.clone())).await
+        through_deadlocks(|| session.update(row.clone())).await?;
+
+        Ok(())
     }
 
     /// The session's values, or none for a payload the application can't read, as the framework has it.
@@ -172,18 +184,28 @@ impl SessionStore for DatabaseStore {
             return self.create(id, payload, identity).await;
         }
 
-        let read = Seen::of(id).await.and_then(|seen| seen.take());
-        match read {
-            Some(read) if self.decode(&read) == self.decode(&payload) => self.renew(id, identity).await,
-            Some(read) => self.change(id, &read, payload, identity).await,
-            None => self.overwrite(id, payload, identity).await,
+        let Some(read) = Seen::of(id).await.and_then(|seen| seen.take()) else {
+            return self.overwrite(id, payload, identity).await;
+        };
+        let is_stored = if self.decode(&read) == self.decode(&payload) {
+            self.renew(id, identity).await?
+        } else {
+            self.change(id, &read, payload, identity).await?
+        };
+
+        if !is_stored && let Some(ended) = SessionEnded::in_this_request().await {
+            ended.set();
         }
+
+        Ok(())
     }
 
     async fn destroy(&self, id: &str) -> laravel::Result<()> {
         let session = self.sessions()?.filter(col("id").eq(id));
 
-        through_deadlocks(|| session.delete()).await
+        through_deadlocks(|| session.delete()).await?;
+
+        Ok(())
     }
 
     async fn destroy_others(&self, user_id: &Json, except: &str) -> laravel::Result<()> {
@@ -191,7 +213,9 @@ impl SessionStore for DatabaseStore {
             .sessions()?
             .filter(col("user_id").eq(self::user_id(user_id)) & col("id").ne(except));
 
-        through_deadlocks(|| others.delete()).await
+        through_deadlocks(|| others.delete()).await?;
+
+        Ok(())
     }
 
     /// Not tried again after a deadlock: the framework carries on, and the next clean-up finds the same sessions.
@@ -205,22 +229,23 @@ impl SessionStore for DatabaseStore {
     }
 }
 
-/// Runs a statement that writes, and again when the database ended it to resolve a deadlock.
+/// Runs a statement that writes, and again when the database ended it to resolve a deadlock, and returns how many rows
+/// it counted.
 ///
 /// `MySQL` and `MariaDB` lock a session's row and its entry in the index on the last activity one after the other. The
 /// clean-up of expired sessions goes through that index, and so takes them in the other order.
-async fn through_deadlocks<F>(statement: impl Fn() -> F) -> laravel::Result<()>
+async fn through_deadlocks<F>(statement: impl Fn() -> F) -> laravel::Result<u64>
 where
     F: Future<Output = laravel::Result<u64>>,
 {
     for _ in 1..ATTEMPTS {
         match statement().await {
             Err(error) if is_deadlock(&error) => {}
-            written => return written.map(drop),
+            written => return written,
         }
     }
 
-    statement().await.map(drop)
+    statement().await
 }
 
 fn is_deadlock(error: &laravel::Error) -> bool {

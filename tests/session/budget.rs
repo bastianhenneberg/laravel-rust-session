@@ -62,6 +62,17 @@ async fn an_unchanged_session_is_stored_without_its_values(app: Application) {
     assert!(!update.contains("payload"), "{update}");
 }
 
+/// The driver asks once whether the session is gone or only looked the same to the database.
+#[laravel::test(app = app::create)]
+async fn a_session_that_ended_meanwhile_costs_an_unchanged_request_one_statement_more(app: Application) {
+    let session = app.post("/login").await;
+    let held = app.post("/nothing").with_cookies_from(&session);
+
+    let statements = statements(overlapping(&app, held, db::table("sessions").delete())).await;
+
+    assert_eq!(statements.len(), 4, "{statements:#?}");
+}
+
 /// Both requests cost two statements as ever; the later one reads the row again under a lock and stores both changes.
 #[laravel::test(app = app::create)]
 async fn two_changes_that_meet_cost_two_statements_more(app: Application) {
