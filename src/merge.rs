@@ -35,12 +35,13 @@ pub(crate) fn merge(read: &Attributes, stored: &Attributes, mine: &Attributes) -
 
 /// Where both changed the same value, this request's counts, being the later one. A value this request took away stays
 /// when it is not the one it read anymore: a message stored after this request showed the one before is still to be
-/// shown.
+/// shown. Signing out counts in either order.
 fn merge_values(read: &Attributes, stored: &Attributes, mine: &Attributes) -> Attributes {
     let mut merged = stored.clone();
 
     for (name, value) in mine {
-        if read.get(name) != Some(value) {
+        let signed_out = name == AUTH && read.contains_key(AUTH) && !stored.contains_key(AUTH);
+        if read.get(name) != Some(value) && !signed_out {
             merged.insert(name.clone(), value.clone());
         }
     }
@@ -153,6 +154,8 @@ mod tests {
 
         assert_eq!(merged(signed_in(7), signed_in(8), json!({})), json!({}));
         assert_eq!(merged(signed_in(7), json!({}), signed_in(7)), json!({}));
+        assert_eq!(merged(signed_in(7), json!({}), signed_in(8)), json!({}));
+        assert_eq!(merged(json!({}), json!({}), signed_in(8)), signed_in(8));
     }
 
     fn flashing(message: &str) -> Value {
