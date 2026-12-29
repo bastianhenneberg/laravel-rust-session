@@ -1,10 +1,16 @@
 //! A `database` session driver for Laravel for Rust that keeps what overlapping requests store.
 //!
 //! This is a community package. It is not made, maintained or endorsed by Laravel.
+#![doc = include_str!("../docs/guide.md")]
 #![warn(missing_docs, missing_debug_implementations)]
 
 mod merge;
 mod store;
+
+// The README's examples run as doctests of their own; both READMEs show the same code, checked by tests/readme.rs.
+#[cfg(doctest)]
+#[doc = include_str!("../docs/readme-examples.md")]
+struct ReadmeDoctests;
 
 use laravel::container::Registrar;
 use laravel::db::DatabaseManager;
