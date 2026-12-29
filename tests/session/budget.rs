@@ -3,17 +3,16 @@
 use std::sync::{Arc, Mutex};
 
 use laravel::db;
-use laravel::testing::TestRequest;
 use laravel::testing::prelude::*;
 
-use crate::app;
+use crate::app::{self, overlapping};
 
 fn on_the_frameworks_driver() -> Application {
     app::without_the_package::<i64>().create()
 }
 
-/// The statements on the sessions table while `request` runs.
-async fn statements(request: TestRequest) -> Vec<String> {
+/// The statements on the sessions table while `requests` run.
+async fn statements(requests: impl IntoFuture) -> Vec<String> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     db::listen(move |query| {
@@ -21,7 +20,7 @@ async fn statements(request: TestRequest) -> Vec<String> {
             log.lock().expect("the log").push(query.sql.clone());
         }
     });
-    request.await.assert_ok();
+    requests.await;
 
     let statements = seen.lock().expect("the log");
     statements.clone()
@@ -61,4 +60,15 @@ async fn an_unchanged_session_is_stored_without_its_values(app: Application) {
     let update = statements.last().expect("the session is stored");
     assert!(update.to_lowercase().starts_with("update"), "{update}");
     assert!(!update.contains("payload"), "{update}");
+}
+
+/// Both requests cost two statements as ever; the later one reads the row again under a lock and stores both changes.
+#[laravel::test(app = app::create)]
+async fn two_changes_that_meet_cost_two_statements_more(app: Application) {
+    let session = app.post("/login").await;
+    let change = |name: &str| app.post("/put").with_cookies_from(&session).json(json!({ name: 1 }));
+
+    let statements = statements(overlapping(&app, change("late"), change("early"))).await;
+
+    assert_eq!(statements.len(), 6, "{statements:#?}");
 }

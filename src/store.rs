@@ -2,7 +2,8 @@
 //!
 //! The framework reads a session when a request starts and writes all of it back when the request ends, so a request
 //! that only looked at the session still replaces what another one stored in between. This store remembers what the
-//! request read and leaves a payload the request didn't change alone.
+//! request read: a payload the request didn't change is left alone, and a change is stored only over the payload it was
+//! made on. When another request was faster, both changes are merged.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -10,10 +11,12 @@ use std::time::Duration;
 use laravel::config::session::Session as SessionConfig;
 use laravel::context::Context;
 use laravel::crypt;
-use laravel::db::{self, Builder, DatabaseManager, Value, col, values};
+use laravel::db::{self, Builder, Condition, Connection, DatabaseManager, Driver, Expr, Value, Values, col, values};
 use laravel::session::{Identity, SessionStore, Write};
 use laravel::time::Timestamp;
 use serde_json::{Map, Value as Json};
+
+use crate::merge::{AUTH, merge};
 
 /// Keeps each session in a row of the framework's `sessions` table.
 #[derive(Debug)]
@@ -34,24 +37,21 @@ impl DatabaseStore {
         }
     }
 
-    fn sessions(&self) -> laravel::Result<Builder> {
-        let connection = match &self.connection {
-            Some(name) => self.database.connection(name)?,
-            None => self.database.default_connection()?,
-        };
+    fn connection(&self) -> laravel::Result<Connection> {
+        match &self.connection {
+            Some(name) => self.database.connection(name),
+            None => self.database.default_connection(),
+        }
+    }
 
-        Ok(connection.table(self.table.as_str()))
+    fn sessions(&self) -> laravel::Result<Builder> {
+        Ok(self.connection()?.table(self.table.as_str()))
     }
 
     async fn create(&self, id: &str, payload: String, identity: &Identity) -> laravel::Result<()> {
-        let row = values! {
-            id: id,
-            user_id: identity.user_id().map(|id| db::expr(user_id(id))),
-            ip_address: identity.ip_address().map(|ip| ip.to_string()),
-            user_agent: identity.user_agent(),
-            payload: payload,
-            last_activity: now(),
-        };
+        let row = replacing(payload, identity)
+            .set("id", id)
+            .set("user_id", account(identity));
         let replaced = ["user_id", "ip_address", "user_agent", "payload", "last_activity"];
         self.sessions()?.upsert(row, ["id"], replaced).await?;
 
@@ -62,26 +62,55 @@ impl DatabaseStore {
     async fn renew(&self, id: &str, identity: &Identity) -> laravel::Result<()> {
         self.sessions()?
             .filter(col("id").eq(id))
-            .update(values! {
-                ip_address: identity.ip_address().map(|ip| ip.to_string()),
-                user_agent: identity.user_agent(),
-                last_activity: now(),
-            })
+            .update(renewing(identity))
             .await?;
 
         Ok(())
     }
 
+    /// Stores what a request made of the payload it `read`. A session that is gone by now stays gone.
+    async fn change(&self, id: &str, read: &str, payload: String, identity: &Identity) -> laravel::Result<()> {
+        let unchanged = col("id").eq(id) & self.holds(read)?;
+        let row = replacing(payload.clone(), identity).set("user_id", account(identity));
+        if self.sessions()?.filter(unchanged).update(row).await? > 0 {
+            return Ok(());
+        }
+
+        let (read, mine) = (self.decode(read), self.decode(&payload));
+        self.connection()?
+            .transaction(async |_| {
+                let session = self.sessions()?.filter(col("id").eq(id));
+                let stored: Option<String> = session.clone().lock_for_update().value("payload").await?;
+                let Some(stored) = stored else {
+                    return Ok(());
+                };
+
+                let merged = merge(&read, &self.decode(&stored), &mine);
+                let mut row = replacing(self.encode(&merged)?, identity);
+                // The column names the account the merged session is signed in to...
+                if merged.get(AUTH) == mine.get(AUTH) {
+                    row = row.set("user_id", account(identity));
+                }
+                session.update(row).await?;
+
+                Ok(())
+            })
+            .await
+    }
+
+    /// Whether the row still holds `payload`, byte by byte: MySQL and MariaDB compare text without regard to case.
+    fn holds(&self, payload: &str) -> laravel::Result<Condition> {
+        Ok(match self.connection()?.driver() {
+            Driver::MySql | Driver::MariaDb => db::raw!("cast(payload as binary) = cast({payload} as binary)").into(),
+            _ => col("payload").eq(payload),
+        })
+    }
+
+    /// Stores a session nobody remembers reading, as outside of a request.
     async fn overwrite(&self, id: &str, payload: String, identity: &Identity) -> laravel::Result<()> {
         self.sessions()?
             .filter(col("id").eq(id))
-            .update(values! {
-                user_id: identity.user_id().map(|id| db::expr(user_id(id))),
-                ip_address: identity.ip_address().map(|ip| ip.to_string()),
-                user_agent: identity.user_agent(),
-                payload: payload,
-                last_activity: now(),
-            })
+            .update(replacing(payload, identity).set("user_id", account(identity)))
             .await?;
 
         Ok(())
@@ -96,6 +125,16 @@ impl DatabaseStore {
         };
 
         serde_json::from_str(&json).unwrap_or_default()
+    }
+
+    fn encode(&self, session: &Map<String, Json>) -> laravel::Result<String> {
+        let json = serde_json::to_string(session)?;
+
+        if self.encrypted {
+            crypt::encrypt_string(&json)
+        } else {
+            Ok(json)
+        }
     }
 }
 
@@ -131,7 +170,8 @@ impl SessionStore for DatabaseStore {
         let read = Seen::of(id).await.and_then(|seen| seen.take());
         match read {
             Some(read) if self.decode(&read) == self.decode(&payload) => self.renew(id, identity).await,
-            _ => self.overwrite(id, payload, identity).await,
+            Some(read) => self.change(id, &read, payload, identity).await,
+            None => self.overwrite(id, payload, identity).await,
         }
     }
 
@@ -141,7 +181,7 @@ impl SessionStore for DatabaseStore {
         Ok(())
     }
 
-    async fn destroy_others(&self, user_id: &serde_json::Value, except: &str) -> laravel::Result<()> {
+    async fn destroy_others(&self, user_id: &Json, except: &str) -> laravel::Result<()> {
         self.sessions()?
             .filter(col("user_id").eq(self::user_id(user_id)) & col("id").ne(except))
             .delete()
@@ -157,6 +197,20 @@ impl SessionStore for DatabaseStore {
             .await?;
 
         Ok(())
+    }
+}
+
+/// The columns every change of a session's values writes.
+fn replacing(payload: String, identity: &Identity) -> Values {
+    renewing(identity).set("payload", payload)
+}
+
+/// The columns every request writes.
+fn renewing(identity: &Identity) -> Values {
+    values! {
+        ip_address: identity.ip_address().map(|ip| ip.to_string()),
+        user_agent: identity.user_agent(),
+        last_activity: now(),
     }
 }
 
@@ -181,12 +235,17 @@ impl Seen {
     }
 }
 
+/// The account the session is signed in to, for the `user_id` column.
+fn account(identity: &Identity) -> Option<Expr> {
+    identity.user_id().map(|id| db::expr(user_id(id)))
+}
+
 /// The account's ID for the table's `user_id` column: a number, or a text, which a UUID column takes as well.
-fn user_id(id: &serde_json::Value) -> Value<'_> {
+fn user_id(id: &Json) -> Value<'_> {
     match id {
-        serde_json::Value::Number(number) if number.is_i64() => Value::BigInteger(number.as_i64()),
-        serde_json::Value::Number(number) if number.is_u64() => Value::UnsignedInteger(number.as_u64()),
-        serde_json::Value::String(text) => Value::Text(Some(text.as_str().into())),
+        Json::Number(number) if number.is_i64() => Value::BigInteger(number.as_i64()),
+        Json::Number(number) if number.is_u64() => Value::UnsignedInteger(number.as_u64()),
+        Json::String(text) => Value::Text(Some(text.as_str().into())),
         other => Value::Text(Some(other.to_string().into())),
     }
 }
@@ -198,4 +257,21 @@ fn now() -> Timestamp {
 /// The last activity before which a session has expired.
 fn idle_since(lifetime: Duration) -> Timestamp {
     now().checked_sub(lifetime).unwrap_or(Timestamp::MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_account_id_keeps_its_kind() {
+        assert!(matches!(user_id(&json!(7)), Value::BigInteger(Some(7))));
+        assert!(matches!(
+            user_id(&json!(u64::MAX)),
+            Value::UnsignedInteger(Some(u64::MAX))
+        ));
+        assert!(matches!(user_id(&json!("ada")), Value::Text(Some(text)) if text == "ada"));
+    }
 }

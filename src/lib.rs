@@ -3,6 +3,7 @@
 //! This is a community package. It is not made, maintained or endorsed by Laravel.
 #![warn(missing_docs, missing_debug_implementations)]
 
+mod merge;
 mod store;
 
 use laravel::container::Registrar;

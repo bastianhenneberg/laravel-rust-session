@@ -4,4 +4,6 @@ mod app;
 mod budget;
 mod driver;
 mod ending;
+mod merging;
 mod overlap;
+mod parallel;

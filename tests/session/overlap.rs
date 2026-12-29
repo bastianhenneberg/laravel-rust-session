@@ -22,7 +22,7 @@ async fn messages_beside(app: &Application, held: &str) -> Vec<Value> {
         .with_cookies_from(&session)
         .json(json!({ "message": "Saved" }));
 
-    let (held, flash) = overlapping(app, held, flash.into_future()).await;
+    let (held, flash) = overlapping(app, held, flash).await;
     held.assert_ok();
     flash.assert_ok();
 

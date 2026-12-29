@@ -65,3 +65,24 @@ async fn a_row_an_administrator_deleted_stays_deleted(app: Application) {
         assert_stays_ended(&app, held(&app, &login), &login, end).await;
     }
 }
+
+/// A limit of the framework no store can lift: every answer sets the session's cookie, a late one the ID of before. The
+/// session behind it is gone, so the browser is signed out, never signed in to an ended session.
+#[laravel::test(app = app::create)]
+async fn a_late_answer_sets_the_cookie_back_to_the_ended_session(app: Application) {
+    let guest = app.post("/nothing").await;
+    let (late, login) = overlapping(
+        &app,
+        changing_nothing(&app, &guest),
+        app.post("/login").with_cookies_from(&guest),
+    )
+    .await;
+
+    let cookie = &app.config().session.cookie;
+    assert_eq!(late.cookie(cookie), Some(guest.text()));
+    assert_ne!(login.cookie(cookie), Some(guest.text()));
+    app.get("/session")
+        .with_cookies_from(&late)
+        .await
+        .assert_json_missing_path("values._auth");
+}

@@ -30,13 +30,22 @@ pub fn create() -> Application {
 
 /// The application with accounts whose ID is an `Id`, on the package's driver.
 pub fn configure<Id: KnownId>() -> ApplicationBuilder {
-    without_the_package::<Id>().with_providers(|providers| {
+    committing::<Id>().refresh_database()
+}
+
+/// The application as it runs outside of a test: each statement on the database at `DATABASE_URL` commits.
+pub fn committing<Id: KnownId>() -> ApplicationBuilder {
+    basic::<Id>().with_providers(|providers| {
         providers.add(SessionServiceProvider);
     })
 }
 
 /// The same application on the framework's own `database` driver.
 pub fn without_the_package<Id: KnownId>() -> ApplicationBuilder {
+    basic::<Id>().refresh_database()
+}
+
+fn basic<Id: KnownId>() -> ApplicationBuilder {
     Application::configure()
         // Not the crate's own directory, which holds no application.
         .for_testing(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"))
@@ -61,7 +70,6 @@ pub fn without_the_package<Id: KnownId>() -> ApplicationBuilder {
             routing.web(routes::<Id>);
         })
         .with_envs([("SESSION_DRIVER", "database"), ("CACHE_STORE", "memory")])
-        .refresh_database()
 }
 
 /// The ID of the only account there is.
@@ -184,6 +192,12 @@ fn routes<Id: KnownId>(route: &mut Router) {
             session.id()
         },
     );
+    // As Inertia renders a page: it takes the message and the errors of the request before out of the session.
+    route.get("/page", |session: Session| async move {
+        let message: Option<Value> = session.pull("inertia.flash_data");
+        let errors: Option<Value> = session.pull("inertia.errors");
+        Json(json!({ "message": message, "errors": errors }))
+    });
     route.post("/nothing", |session: Session| async move { session.id() });
     // As the framework authorizes a private broadcast channel.
     route.post("/keep-flash", |session: Session| async move {
