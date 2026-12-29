@@ -60,9 +60,9 @@ The session a request ends with is compared with the one it read, for each name 
 
 One statement reads the session and one stores it, as with the framework's driver. For a request that changed nothing,
 the second one no longer sends the values. When two changes meet, the later request reads the row again under a lock and
-stores the result, in a transaction of its own: two statements more, and only on that row. When MySQL or MariaDB ends a
-change to resolve a deadlock, such as with the clean-up of expired sessions, the driver stores it anew, up to three
-times in that transaction.
+stores the result, in a transaction of its own: two statements more, and only on that row. When MySQL or MariaDB ends
+the statement that stores or ends a session to resolve a deadlock, such as with the clean-up of expired sessions, the
+driver tries again.
 
 # Sessions end as before
 

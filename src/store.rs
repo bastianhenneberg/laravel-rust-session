@@ -21,8 +21,8 @@ use serde_json::{Map, Value as Json};
 
 use crate::merge::{AUTH, merge};
 
-/// How often a change is stored anew when the database ends its transaction to resolve a deadlock.
-const ATTEMPTS: u32 = 3;
+/// How often a session is stored or ended when the database picks the statement to resolve a deadlock.
+const ATTEMPTS: u32 = 5;
 
 /// Keeps each session in a row of the framework's `sessions` table.
 #[derive(Debug)]
@@ -59,19 +59,16 @@ impl DatabaseStore {
             .set("id", id)
             .set("user_id", account(identity));
         let replaced = ["user_id", "ip_address", "user_agent", "payload", "last_activity"];
-        self.sessions()?.upsert(row, ["id"], replaced).await?;
+        let sessions = self.sessions()?;
 
-        Ok(())
+        through_deadlocks(|| sessions.upsert(row.clone(), ["id"], replaced)).await
     }
 
     /// Keeps the session alive without touching what it holds.
     async fn renew(&self, id: &str, identity: &Identity) -> laravel::Result<()> {
-        self.sessions()?
-            .filter(col("id").eq(id))
-            .update(renewing(identity))
-            .await?;
+        let session = self.sessions()?.filter(col("id").eq(id));
 
-        Ok(())
+        through_deadlocks(|| session.update(renewing(identity))).await
     }
 
     /// Stores what a request made of the payload it `read`. A session that is gone by now stays gone.
@@ -81,7 +78,7 @@ impl DatabaseStore {
         match self.sessions()?.filter(unchanged).update(row).await {
             Ok(0) => {}
             Ok(_) => return Ok(()),
-            // MySQL and MariaDB may end this statement for the clean-up of expired sessions: the transaction tries anew...
+            // The transaction below stores the change, whether or not another one came first...
             Err(error) if is_deadlock(&error) => {}
             Err(error) => return Err(error),
         }
@@ -118,12 +115,10 @@ impl DatabaseStore {
 
     /// Stores a session nobody remembers reading, as outside of a request.
     async fn overwrite(&self, id: &str, payload: String, identity: &Identity) -> laravel::Result<()> {
-        self.sessions()?
-            .filter(col("id").eq(id))
-            .update(replacing(payload, identity).set("user_id", account(identity)))
-            .await?;
+        let session = self.sessions()?.filter(col("id").eq(id));
+        let row = replacing(payload, identity).set("user_id", account(identity));
 
-        Ok(())
+        through_deadlocks(|| session.update(row.clone())).await
     }
 
     /// The session's values, or none for a payload the application can't read, as the framework has it.
@@ -186,20 +181,20 @@ impl SessionStore for DatabaseStore {
     }
 
     async fn destroy(&self, id: &str) -> laravel::Result<()> {
-        self.sessions()?.filter(col("id").eq(id)).delete().await?;
+        let session = self.sessions()?.filter(col("id").eq(id));
 
-        Ok(())
+        through_deadlocks(|| session.delete()).await
     }
 
     async fn destroy_others(&self, user_id: &Json, except: &str) -> laravel::Result<()> {
-        self.sessions()?
-            .filter(col("user_id").eq(self::user_id(user_id)) & col("id").ne(except))
-            .delete()
-            .await?;
+        let others = self
+            .sessions()?
+            .filter(col("user_id").eq(self::user_id(user_id)) & col("id").ne(except));
 
-        Ok(())
+        through_deadlocks(|| others.delete()).await
     }
 
+    /// Not tried again after a deadlock: the framework carries on, and the next clean-up finds the same sessions.
     async fn collect_garbage(&self, lifetime: Duration) -> laravel::Result<()> {
         self.sessions()?
             .filter(col("last_activity").lt(idle_since(lifetime)))
@@ -208,6 +203,24 @@ impl SessionStore for DatabaseStore {
 
         Ok(())
     }
+}
+
+/// Runs a statement that writes, and again when the database ended it to resolve a deadlock.
+///
+/// `MySQL` and `MariaDB` lock a session's row and its entry in the index on the last activity one after the other. The
+/// clean-up of expired sessions goes through that index, and so takes them in the other order.
+async fn through_deadlocks<F>(statement: impl Fn() -> F) -> laravel::Result<()>
+where
+    F: Future<Output = laravel::Result<u64>>,
+{
+    for _ in 1..ATTEMPTS {
+        match statement().await {
+            Err(error) if is_deadlock(&error) => {}
+            written => return written.map(drop),
+        }
+    }
+
+    statement().await.map(drop)
 }
 
 fn is_deadlock(error: &laravel::Error) -> bool {

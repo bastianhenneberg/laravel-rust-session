@@ -5,14 +5,13 @@ use std::time::Duration;
 use laravel::db::{self, Driver, col, values};
 use laravel::task;
 use laravel::testing::prelude::*;
+use laravel::testing::{TestRequest, TestResponse};
 use laravel::time::Timestamp;
 use tokio::sync::Notify;
 
 use crate::app::{self, overlapping};
 
 const TABLE: &str = "parallel_sessions";
-const DEADLOCKED: &str = "deadlocked_sessions";
-const DEADLOCKED_MERGE: &str = "deadlocked_merges";
 
 /// Without a transaction around the test, and so with a table of its own in the database itself.
 fn committing_to(table: &str) -> Application {
@@ -23,12 +22,28 @@ fn committing() -> Application {
     committing_to(TABLE)
 }
 
-fn deadlocking() -> Application {
-    committing_to(DEADLOCKED)
+fn deadlocked_new() -> Application {
+    committing_to("deadlocked_new")
 }
 
-fn deadlocking_merges() -> Application {
-    committing_to(DEADLOCKED_MERGE)
+fn deadlocked_renewal() -> Application {
+    committing_to("deadlocked_renewal")
+}
+
+fn deadlocked_change() -> Application {
+    committing_to("deadlocked_change")
+}
+
+fn deadlocked_merge() -> Application {
+    committing_to("deadlocked_merge")
+}
+
+fn deadlocked_logout() -> Application {
+    committing_to("deadlocked_logout")
+}
+
+fn deadlocked_devices() -> Application {
+    committing_to("deadlocked_devices")
 }
 
 /// A table like the framework's, with its index on the last activity.
@@ -39,7 +54,7 @@ async fn create_table(name: &'static str) -> laravel::Result<()> {
         .schema()
         .create(name, |table| {
             table.string("id").primary();
-            table.big_integer("user_id").nullable();
+            table.big_integer("user_id").nullable().index();
             table.string("ip_address").length(45).nullable();
             table.text("user_agent").nullable();
             table.long_text("payload");
@@ -70,116 +85,211 @@ async fn no_change_of_many_parallel_requests_is_lost(app: Application) -> larave
     db::default_connection()?.schema().drop_if_exists(TABLE).await
 }
 
-/// Only MySQL and `MariaDB` lock the index as well, which the clean-up of expired sessions goes through.
-fn locks_indexes() -> laravel::Result<bool> {
-    Ok(matches!(
-        db::default_connection()?.driver(),
-        Driver::MySql | Driver::MariaDb
-    ))
+/// A request that the database ends in a deadlock, as the clean-up of expired sessions can.
+struct Deadlock {
+    table: &'static str,
+    /// The rival holds the entries of this time in the index on the last activity.
+    held: Timestamp,
+    start: Notify,
+    holding: Notify,
 }
 
-/// Ends the statement that stores the session `id` in a deadlock, as the clean-up of expired sessions can.
-///
-/// Holds the index on the last activity, tells `locked`, and asks for the row once the request, which has the row,
-/// waits for the index. The database ends the transaction that has written less: the request's.
-async fn deadlock(table: &'static str, id: &str, start: &Notify, locked: &Notify) -> laravel::Result<()> {
-    start.notified().await;
-
-    db::transaction(async |_| {
-        for n in 0..50 {
-            let row = values! { id: format!("other{n}"), payload: "{}", last_activity: laravel::now().timestamp() };
-            db::table(table).insert(row).await?;
+impl Deadlock {
+    /// Sessions in a `table` of their own, or `None` where no deadlock can be: only MySQL and `MariaDB` lock the index
+    /// as well.
+    async fn on(app: &Application, table: &'static str) -> laravel::Result<Option<Self>> {
+        if !matches!(db::default_connection()?.driver(), Driver::MySql | Driver::MariaDb) {
+            return Ok(None);
         }
-        let _: Vec<Timestamp> = db::table(table).shared_lock().pluck("last_activity").await?;
-        locked.notify_one();
+        create_table(table).await?;
+        app.freeze_time();
 
-        wait_for_a_waiting_statement_on(table).await?;
-        db::table(table)
-            .filter(col("id").eq(id))
-            .update(values! { ip_address: "203.0.113.9" })
-            .await?;
-
-        Ok(())
-    })
-    .await
-}
-
-async fn wait_for_a_waiting_statement_on(table: &str) -> laravel::Result<()> {
-    for _ in 0..50 {
-        // The server refreshes this view only when nobody has asked for 0.1 seconds...
-        task::sleep(Duration::from_millis(150)).await;
-        let waiting = db::table("information_schema.innodb_trx")
-            .filter(col("trx_state").eq("LOCK WAIT") & col("trx_query").like(format!("%{table}%")))
-            .exists()
-            .await?;
-        if waiting {
-            return Ok(());
-        }
+        Ok(Some(Self {
+            table,
+            held: laravel::now().timestamp(),
+            start: Notify::new(),
+            holding: Notify::new(),
+        }))
     }
 
-    panic!("no statement on {table} waits for a lock");
+    /// Answers `request`, which reads its session, lets `meanwhile` run, and stores the session into the deadlock.
+    async fn end<T>(
+        &self,
+        app: &Application,
+        request: TestRequest,
+        meanwhile: impl IntoFuture<Output = T>,
+    ) -> laravel::Result<(TestResponse, T)> {
+        let (answers, rival) = task::join!(
+            overlapping(app, request, async {
+                let result = meanwhile.await;
+                app.travel(1.minutes());
+                self.start.notify_one();
+                self.holding.notified().await;
+                result
+            }),
+            self.rival()
+        );
+        rival?;
+
+        Ok(answers)
+    }
+
+    /// Holds the index and asks for the rows once the request, which has a row, waits for the index. The database ends
+    /// the transaction that has written less: the request's.
+    async fn rival(&self) -> laravel::Result<()> {
+        self.start.notified().await;
+
+        db::transaction(async |_| {
+            for n in 0..50 {
+                let later = laravel::now().timestamp() + 1.hours();
+                let row = values! { id: format!("other{n}"), payload: "{}", last_activity: later };
+                db::table(self.table).insert(row).await?;
+            }
+            let _: Vec<Timestamp> = db::table(self.table)
+                .filter(col("last_activity").eq(self.held))
+                .shared_lock()
+                .pluck("last_activity")
+                .await?;
+            self.holding.notify_one();
+
+            self.wait_for_the_request().await?;
+            db::table(self.table)
+                .filter(col("payload").ne(""))
+                .update(values! { ip_address: "203.0.113.9" })
+                .await?;
+
+            Ok(())
+        })
+        .await
+    }
+
+    async fn wait_for_the_request(&self) -> laravel::Result<()> {
+        for _ in 0..50 {
+            // The server refreshes this view only when nobody has asked for 0.1 seconds...
+            task::sleep(Duration::from_millis(150)).await;
+            let waiting = db::table("information_schema.innodb_trx")
+                .filter(col("trx_state").eq("LOCK WAIT") & col("trx_query").like(format!("%{}%", self.table)))
+                .exists()
+                .await?;
+            if waiting {
+                return Ok(());
+            }
+        }
+
+        panic!("no statement on {} waits for a lock", self.table);
+    }
+
+    async fn drop_table(self) -> laravel::Result<()> {
+        db::default_connection()?.schema().drop_if_exists(self.table).await
+    }
 }
 
-#[laravel::test(app = deadlocking)]
-async fn a_change_the_database_ends_in_a_deadlock_is_stored(app: Application) -> laravel::Result<()> {
-    if !locks_indexes()? {
+#[laravel::test(app = deadlocked_new)]
+async fn a_new_session_survives_a_deadlock(app: Application) -> laravel::Result<()> {
+    let Some(deadlock) = Deadlock::on(&app, "deadlocked_new").await? else {
         return Ok(());
-    }
-    create_table(DEADLOCKED).await?;
-    let session = app.post("/login").await;
-    let id = session.text();
+    };
+    app.post("/login").await;
 
-    let (start, locked) = (Notify::new(), Notify::new());
+    let new = app.post("/put").json(json!({ "name": "Taylor" }));
+    let (new, ()) = deadlock.end(&app, new, async {}).await?;
+    new.assert_ok();
+
+    let page = app.get("/session").with_cookies_from(&new).await;
+    page.assert_json_path("values.name", "Taylor");
+    deadlock.drop_table().await
+}
+
+#[laravel::test(app = deadlocked_renewal)]
+async fn a_request_that_changed_nothing_survives_a_deadlock(app: Application) -> laravel::Result<()> {
+    let Some(deadlock) = Deadlock::on(&app, "deadlocked_renewal").await? else {
+        return Ok(());
+    };
+    let session = app.post("/login").await;
+
+    let nothing = app.post("/nothing").with_cookies_from(&session);
+    let (nothing, ()) = deadlock.end(&app, nothing, async {}).await?;
+    nothing.assert_ok();
+
+    let active: Option<Timestamp> = db::table(deadlock.table)
+        .filter(col("id").eq(session.text()))
+        .value("last_activity")
+        .await?;
+    assert!(active > Some(deadlock.held), "the session is kept alive");
+    deadlock.drop_table().await
+}
+
+#[laravel::test(app = deadlocked_change)]
+async fn a_change_survives_a_deadlock(app: Application) -> laravel::Result<()> {
+    let Some(deadlock) = Deadlock::on(&app, "deadlocked_change").await? else {
+        return Ok(());
+    };
+    let session = app.post("/login").await;
+
     let change = app
         .post("/put")
         .with_cookies_from(&session)
         .json(json!({ "name": "Taylor" }));
-    let ((change, ()), rival) = task::join!(
-        overlapping(&app, change, async {
-            app.travel(1.minutes());
-            start.notify_one();
-            locked.notified().await;
-        }),
-        deadlock(DEADLOCKED, &id, &start, &locked)
-    );
-    rival?;
+    let (change, ()) = deadlock.end(&app, change, async {}).await?;
     change.assert_ok();
 
     let page = app.get("/session").with_cookies_from(&session).await;
     page.assert_json_path("values.name", "Taylor");
-    db::default_connection()?.schema().drop_if_exists(DEADLOCKED).await
+    deadlock.drop_table().await
 }
 
-#[laravel::test(app = deadlocking_merges)]
-async fn two_changes_whose_merge_ends_in_a_deadlock_are_both_stored(app: Application) -> laravel::Result<()> {
-    if !locks_indexes()? {
+#[laravel::test(app = deadlocked_merge)]
+async fn two_changes_survive_a_deadlock_of_their_merge(app: Application) -> laravel::Result<()> {
+    let Some(deadlock) = Deadlock::on(&app, "deadlocked_merge").await? else {
         return Ok(());
-    }
-    create_table(DEADLOCKED_MERGE).await?;
+    };
     let session = app.post("/login").await;
-    let id = session.text();
 
-    let (start, locked) = (Notify::new(), Notify::new());
     let put = |values| app.post("/put").with_cookies_from(&session).json(values);
-    let ((change, other), rival) = task::join!(
-        overlapping(&app, put(json!({ "name": "Taylor" })), async {
-            let other = put(json!({ "city": "Bonn" })).await;
-            app.travel(1.minutes());
-            start.notify_one();
-            locked.notified().await;
-            other
-        }),
-        deadlock(DEADLOCKED_MERGE, &id, &start, &locked)
-    );
-    rival?;
+    let change = put(json!({ "name": "Taylor" }));
+    let (change, other) = deadlock.end(&app, change, put(json!({ "city": "Bonn" }))).await?;
     other.assert_ok();
     change.assert_ok();
 
     let page = app.get("/session").with_cookies_from(&session).await;
     page.assert_json_path("values.name", "Taylor");
     page.assert_json_path("values.city", "Bonn");
-    db::default_connection()?
-        .schema()
-        .drop_if_exists(DEADLOCKED_MERGE)
-        .await
+    deadlock.drop_table().await
+}
+
+#[laravel::test(app = deadlocked_logout)]
+async fn signing_out_survives_a_deadlock(app: Application) -> laravel::Result<()> {
+    let Some(deadlock) = Deadlock::on(&app, "deadlocked_logout").await? else {
+        return Ok(());
+    };
+    let session = app.post("/login").await;
+
+    let logout = app.post("/logout").with_cookies_from(&session);
+    let (logout, ()) = deadlock.end(&app, logout, async {}).await?;
+    logout.assert_ok();
+
+    let ended = db::table(deadlock.table).filter(col("id").eq(session.text()));
+    assert!(!ended.exists().await?);
+    deadlock.drop_table().await
+}
+
+#[laravel::test(app = deadlocked_devices)]
+async fn signing_out_other_devices_survives_a_deadlock(app: Application) -> laravel::Result<()> {
+    let Some(deadlock) = Deadlock::on(&app, "deadlocked_devices").await? else {
+        return Ok(());
+    };
+    let other = app.post("/login").await;
+    // Only the other device's session is in the rival's way: a guest's entry ends what the rival holds of the index.
+    app.travel(1.minutes());
+    app.post("/put").json(json!({ "name": "Guest" })).await;
+    app.travel(1.minutes());
+    let session = app.post("/login").await;
+
+    let password = app.post("/password").with_cookies_from(&session);
+    let (password, ()) = deadlock.end(&app, password, async {}).await?;
+    password.assert_ok();
+
+    let ended = db::table(deadlock.table).filter(col("id").eq(other.text()));
+    assert!(!ended.exists().await?);
+    deadlock.drop_table().await
 }
