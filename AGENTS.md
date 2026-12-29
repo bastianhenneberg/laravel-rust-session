@@ -47,8 +47,9 @@ When skills disagree, the Laravel for Rust skills win for anything the framework
 - Never bring a session back. A session that logging out, a new ID, a new password or an administrator ended has no
   row; only a new session (`Write::New`) may insert one. Every other write is an `UPDATE` that names the row.
 - A request that changed nothing writes no payload and costs no query more than the framework's driver.
-- An answer goes without the session's cookie only when the request kept the ID it came with and found no row for it. An
-  answer that brings a new ID always sets it: signing in and out depend on it.
+- An answer goes without the session's cookie only when the request kept the ID it came with and found no row for it, or
+  came with an ID that was just replaced and is a guest's that took no new ID itself. Every other answer sets it:
+  signing in and out depend on it.
 - Who is signed in is never put together from two requests: `_auth` comes whole from one of them.
 - What a session holds never reaches a log, an error, a job or `Debug`.
 - Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/checklist.html) and the

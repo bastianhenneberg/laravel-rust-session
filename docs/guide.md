@@ -138,6 +138,8 @@ What a session holds is kept in memory while its request runs. It never reaches 
   It can sign in with a password, and a second factor as well, but a message such as "wrong password" isn't shown until
   then. What keeps something in the guest's session between two requests works only after that minute: a passkey, a
   sign-in with another service, and the CSRF token of a browser that sends no `Sec-Fetch-Site`, as over plain HTTP.
+- **Another account in the same session** needs a new session ID, as `auth.login()` gives it. When an application writes
+  `_auth` itself, what an overlapping request stored for the account before stays.
 - **Answers can overtake each other.** When a request stores its session just before another one ends it, both answers
   set the cookie, and the one that reaches the browser last counts.
 - **A new session ID starts from what its own request read.** What another request stored under the old ID in the

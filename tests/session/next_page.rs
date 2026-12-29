@@ -3,7 +3,6 @@
 
 use laravel::axum::extract::Path;
 use laravel::crypt;
-
 use laravel::inertia::{self, Inertia, RootPage, ValidationErrors, props};
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};

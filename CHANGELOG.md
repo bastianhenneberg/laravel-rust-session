@@ -4,7 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.2.0 – 2026-12-29
+
+### Security
+
+- **0.1.0 could hand what one person's request stored to the next person at the same browser.** It happened when
+  somebody signed out with the session's ID kept, by `session.flush()` or `session.forget("_auth")`, while another
+  request of theirs changed the session. That change stayed, even a secret shown once, and whoever signed in next got
+  it. Signing out now ends everything the session holds, whichever request is stored first. `auth.logout()` and
+  `session.invalidate()` give the session a new ID and were never affected. Upgrade if your application signs out the
+  other way.
 
 ### Behavior changes
 
@@ -12,8 +21,7 @@ All notable changes to this project are documented here. The format follows
   failed validation. The framework drops them after the next request, even one in the background that shows no page, so
   a message could be lost between a change and the page it led to. When no page follows, they stay in the session until
   one does, or until it ends, is emptied or changes hands. Other flash data still ends with the next request.
-- Signing out without a new session ID, as with `session.flush()`, now ends everything the session holds. What an
-  overlapping request changed in it used to stay, for whoever signed in next at the same browser.
+- Signing out without a new session ID now ends everything the session holds, see Security.
 
 ### Fixed
 
