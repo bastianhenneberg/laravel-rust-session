@@ -12,6 +12,8 @@ All notable changes to this project are documented here. The format follows
   failed validation. The framework drops them after the next request, even one in the background that shows no page, so
   a message could be lost between a change and the page it led to. When no page follows, they stay in the session until
   one does, or until it ends, is emptied or changes hands. Other flash data still ends with the next request.
+- Signing out without a new session ID, as with `session.flush()`, now ends everything the session holds. What an
+  overlapping request changed in it used to stay, for whoever signed in next at the same browser.
 
 ### Fixed
 

@@ -424,6 +424,24 @@ async fn a_message_stays_gone_when_the_session_is_emptied_meanwhile(app: Applica
     }
 }
 
+/// Whoever signs out by emptying the session leaves nothing behind, in whichever order the two are stored.
+#[laravel::test(app = with_pages)]
+async fn a_message_left_while_the_browser_signs_out_is_gone(app: Application) {
+    let login = app.post("/login").await;
+    let empty = app.post("/empty/only").with_cookies_from(&login);
+    overlapping(&app, save(&app, &login), empty).await;
+    assert_eq!(page(&app, &login).await.0, Value::Null, "the message is stored last");
+
+    let login = app.post("/login").await;
+    let empty = app.post("/empty/only").with_cookies_from(&login);
+    overlapping(&app, empty, save(&app, &login)).await;
+    assert_eq!(
+        page(&app, &login).await.0,
+        Value::Null,
+        "the empty session is stored last"
+    );
+}
+
 #[laravel::test(app = in_memory)]
 async fn another_configured_driver_keeps_the_frameworks_rule(app: Application) {
     let login = app.post("/login").await;

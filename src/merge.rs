@@ -17,7 +17,16 @@ type Attributes = Map<String, Value>;
 ///
 /// Values are taken whole, by their name at the top of the session: who is signed in comes from one of the two and is
 /// never put together from both. What Inertia leaves for the next page has names of its own.
+///
+/// Signing out ends the session, in either order. When it kept its ID, what the other request stored is not for whoever
+/// signs in next.
 pub(crate) fn merge(read: &Attributes, stored: &Attributes, mine: &Attributes) -> Attributes {
+    if is_signed_in(read)
+        && let Some(signed_out) = [mine, stored].into_iter().find(|session| !is_signed_in(session))
+    {
+        return signed_out.clone();
+    }
+
     let mut merged = merge_values(read, stored, mine);
 
     if merged.contains_key(INERTIA) {
@@ -33,20 +42,26 @@ pub(crate) fn merge(read: &Attributes, stored: &Attributes, mine: &Attributes) -
     merged
 }
 
+/// Whether an account is signed in. Signing out of the only guard by its name leaves an empty value.
+fn is_signed_in(session: &Attributes) -> bool {
+    session
+        .get(AUTH)
+        .is_some_and(|auth| auth.as_object().is_none_or(|guards| !guards.is_empty()))
+}
+
 /// Where both changed the same value, this request's counts, being the later one. A value this request took away stays
 /// when it is not the one it read anymore: a message stored after this request showed the one before is still to be
-/// shown. Signing out counts in either order.
+/// shown.
 fn merge_values(read: &Attributes, stored: &Attributes, mine: &Attributes) -> Attributes {
     let mut merged = stored.clone();
 
     for (name, value) in mine {
-        let signed_out = name == AUTH && read.contains_key(AUTH) && !stored.contains_key(AUTH);
-        if read.get(name) != Some(value) && !signed_out {
+        if read.get(name) != Some(value) {
             merged.insert(name.clone(), value.clone());
         }
     }
     for (name, value) in read {
-        if !mine.contains_key(name) && (name == AUTH || stored.get(name) == Some(value)) {
+        if !mine.contains_key(name) && stored.get(name) == Some(value) {
             merged.remove(name);
         }
     }
@@ -156,6 +171,17 @@ mod tests {
         assert_eq!(merged(signed_in(7), json!({}), signed_in(7)), json!({}));
         assert_eq!(merged(signed_in(7), json!({}), signed_in(8)), json!({}));
         assert_eq!(merged(json!({}), json!({}), signed_in(8)), signed_in(8));
+    }
+
+    #[test]
+    fn signing_out_leaves_nothing_of_the_other_request() {
+        let read = json!({ "_auth": { "web": { "id": 7 } }, "cart": 1 });
+        let changed = json!({ "_auth": { "web": { "id": 7 } }, "cart": 2, "secret": "a" });
+
+        for signed_out in [json!({}), json!({ "theme": "dark" }), json!({ "_auth": {} })] {
+            assert_eq!(merged(read.clone(), changed.clone(), signed_out.clone()), signed_out);
+            assert_eq!(merged(read.clone(), signed_out.clone(), changed.clone()), signed_out);
+        }
     }
 
     fn flashing(message: &str) -> Value {

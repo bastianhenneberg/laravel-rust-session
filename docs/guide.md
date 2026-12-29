@@ -59,6 +59,8 @@ The session a request ends with is compared with the one it read, for each name 
 - Messages for the next page stay for exactly one more page, whichever request left them.
 - Who is signed in, `_auth`, is one value. The account and the fingerprint of its password come from the same request,
   and signing out counts over a change of the account, whichever of the two is stored first.
+- Signing out ends what the session holds, even when it keeps its ID, as after `session.flush()`. Nothing that an
+  overlapping request stored before or after it stays for whoever signs in next.
 
 # The session's cookie
 
