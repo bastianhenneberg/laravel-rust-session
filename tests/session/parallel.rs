@@ -7,11 +7,15 @@ use laravel::task;
 use laravel::testing::prelude::*;
 use laravel::testing::{TestRequest, TestResponse};
 use laravel::time::Timestamp;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 
 use crate::app::{self, overlapping};
 
 const TABLE: &str = "parallel_sessions";
+
+/// Held by the test that looks for waiting statements: the server refreshes its view of them only when nobody has asked
+/// for 0.1 seconds, so tests that ask at the same time would all see the old one.
+static LOOKING_FOR_WAITING_STATEMENTS: Mutex<()> = Mutex::const_new(());
 
 /// Without a transaction around the test, and so with a table of its own in the database itself.
 fn committing_to(table: &str) -> Application {
@@ -165,7 +169,7 @@ impl Deadlock {
 
     async fn wait_for_the_request(&self) -> laravel::Result<()> {
         for _ in 0..50 {
-            // The server refreshes this view only when nobody has asked for 0.1 seconds...
+            let _alone = LOOKING_FOR_WAITING_STATEMENTS.lock().await;
             task::sleep(Duration::from_millis(150)).await;
             let waiting = db::table("information_schema.innodb_trx")
                 .filter(col("trx_state").eq("LOCK WAIT") & col("trx_query").like(format!("%{}%", self.table)))
