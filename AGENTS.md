@@ -7,7 +7,7 @@ crate is meant to be read and reused by others, so it is held to library standar
 
 - The crate is the repository root: `src/lib.rs` is the service provider, `src/store.rs` the driver, `src/merge.rs`
   how two changes of one session become one, `src/cookie.rs` the middleware that keeps an ended session's cookie out of
-  a late answer.
+  a late answer, `src/next_page.rs` the one that keeps messages until there is a page.
 - `tests/session/`: the driver in an application, one test crate; `app.rs` is the application, with the middleware
   that holds a request while another one runs. `tests/migrations/` are its tables.
 - `tests/readme.rs` keeps both READMEs and `docs/readme-examples.md` the same.

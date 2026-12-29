@@ -26,7 +26,9 @@ The provider replaces the driver behind the name `database`. `SESSION_TABLE`, `S
 and `SESSION_ENCRYPT` count as before, stored sessions are read as they are, and everything that asks for the
 `database` driver still finds it. With another driver configured, the provider changes nothing.
 
-It also adds a middleware around the route groups, for [the session's cookie](#the-sessions-cookie).
+It also adds a middleware around the route groups, for [the session's cookie](#the-sessions-cookie), and one at the end
+of `web` and `api`, for [what waits for the next page](#what-waits-for-the-next-page). Inertia's middleware belongs
+after it, where `with_middleware` puts it.
 
 # What happens to a session
 
@@ -68,6 +70,27 @@ came with and finds that session gone at the end. The browser keeps the newer co
 Every other answer sets them as before: the first visit, signing in and out, a new session ID, a session that expired and
 a browser that is remembered. When nothing replaced the session, such as after an administrator deleted it, the browser
 keeps the ID it has, which opens nothing, and the next request starts a new session.
+
+# What waits for the next page
+
+A message for the next page lasts one request, whatever that request answers: Inertia drops its flash data and errors
+after an answer without a page, except a redirect. A request in the background that comes in between a change and the
+page it leads to, such as one that authorizes a broadcast channel, used up a message nobody had seen.
+
+With this driver, `inertia.flash_data`, `inertia.errors` and the errors of a failed validation wait for the next page. A
+request uses them up when it is an Inertia visit, answers with HTML or, as before, redirects with errors. Any other
+request leaves them where they are, and a message of its own replaces the one that waits.
+
+- A message is shown once. When a page shows it while such a request runs, the request doesn't bring it back.
+- When no page follows, the message stays in the session until one does, or until the session ends.
+- Other flash data ends with the next request, as Laravel has it.
+
+## Secrets shown once
+
+A new access token or a client's secret, flashed with Inertia so that one page shows it, waits like any other message:
+it isn't lost to a request in the background, the next page shows it, and then it is gone from the session. Until that
+page comes, the secret is part of the session's row, which requests in the background keep alive. Set
+`SESSION_ENCRYPT=true` when you flash secrets, so that the database, and every copy of it, holds them only encrypted.
 
 # What it costs
 

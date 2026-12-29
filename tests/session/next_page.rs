@@ -1,0 +1,299 @@
+//! A message for the next page waits for it, whatever answers without a page in between. With the real Inertia, which
+//! drops what waits after every answer that is no page.
+
+use laravel::crypt;
+use laravel::inertia::{self, Inertia, RootPage, ValidationErrors, props};
+use laravel::testing::prelude::*;
+use laravel::testing::{TestRequest, TestResponse};
+use laravel::validation::InvalidInput;
+use laravel::view::Html;
+use serde_json::Value;
+
+use crate::app::{self, overlapping, row, stored};
+
+struct Pages;
+
+impl inertia::Middleware for Pages {
+    fn root_view(&self, page: &RootPage<'_>) -> laravel::Result<Html> {
+        Ok(page.body())
+    }
+}
+
+fn with_pages() -> Application {
+    pages().create()
+}
+
+fn encrypted() -> Application {
+    pages().with_env("SESSION_ENCRYPT", "true").create()
+}
+
+fn in_memory() -> Application {
+    pages().with_env("SESSION_DRIVER", "memory").create()
+}
+
+fn pages() -> laravel::foundation::ApplicationBuilder {
+    app::configure::<i64>()
+        .with_middleware(|middleware, _| {
+            middleware.web(|web| {
+                web.append(inertia::middleware(Pages));
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/home", async || inertia::render("Home", props! {}));
+                route.post("/save", |Json(toast): Json<String>| async move {
+                    inertia::flash("toast", toast)?;
+                    Ok::<_, laravel::Error>(Redirect::to("/home"))
+                });
+                // A request in the background that leaves a message itself.
+                route.post("/upload", async || {
+                    inertia::flash("toast", "Uploaded.")?;
+                    Ok::<_, laravel::Error>("done")
+                });
+                route.post("/invalid", async || {
+                    Err::<Redirect, _>(laravel::Error::from(InvalidInput::new().with("name", "Required.")))
+                });
+                route.post("/refuse", |inertia: Inertia| async move {
+                    inertia.with_errors(ValidationErrors::new().with("name", "Taken."));
+                    "refused"
+                });
+                route.get("/unread", async || Json(json!({ "unread": 1 })));
+                route.get("/away", async || Redirect::to("/home"));
+                route.get("/html", async || Html::raw("<p>A page</p>"));
+                route.get("/forbidden", async || {
+                    Err::<String, _>(laravel::abort(StatusCode::FORBIDDEN))
+                });
+            });
+        })
+}
+
+fn save(app: &Application, session: &TestResponse) -> TestRequest {
+    app.post("/save").with_cookies_from(session).json("Saved.")
+}
+
+/// The message and the errors the next page shows.
+async fn page(app: &Application, session: &TestResponse) -> (Value, Value) {
+    let page = app
+        .get("/home")
+        .with_cookies_from(session)
+        .await
+        .assert_ok()
+        .assert_inertia();
+    let page = serde_json::to_value(page.page()).expect("the page is JSON");
+
+    (page["flash"]["toast"].clone(), page["props"]["errors"].clone())
+}
+
+async fn toasts(app: &Application, session: &TestResponse) -> [Value; 2] {
+    [page(app, session).await.0, page(app, session).await.0]
+}
+
+fn once(message: &str) -> [Value; 2] {
+    [json!(message), Value::Null]
+}
+
+async fn assert_kept_by_requests_without_a_page(app: Application) {
+    let login = app.post("/login").await;
+    let background = [
+        (app.get("/unread"), 200),
+        // As Echo asks for a private channel.
+        (app.post("/keep-flash"), 200),
+        (app.get("/forbidden").header("accept", "application/json"), 403),
+        (app.post("/put").json(json!({ "name": "Taylor" })), 200),
+    ];
+
+    for (request, status) in background {
+        save(&app, &login).await.assert_redirect_to("/home");
+        request.with_cookies_from(&login).await.assert_status(status);
+        app.get("/unread").with_cookies_from(&login).await.assert_ok();
+
+        assert_eq!(toasts(&app, &login).await, once("Saved."));
+    }
+}
+
+#[laravel::test(app = with_pages)]
+async fn a_message_waits_for_the_next_page(app: Application) {
+    assert_kept_by_requests_without_a_page(app).await;
+}
+
+#[laravel::test(app = encrypted)]
+async fn a_message_waits_in_an_encrypted_session(app: Application) {
+    assert_kept_by_requests_without_a_page(app).await;
+}
+
+/// A secret an application shows once, such as a new access token: on one page, and in no row afterwards.
+#[laravel::test(app = encrypted)]
+async fn a_secret_is_shown_once_and_gone(app: Application) {
+    const SECRET: &str = "secret-token";
+    let login = app.post("/login").await;
+    app.post("/save")
+        .with_cookies_from(&login)
+        .json(SECRET)
+        .await
+        .assert_redirect();
+
+    for _ in 0..3 {
+        for request in [app.get("/unread"), app.post("/keep-flash")] {
+            let answer = request.with_cookies_from(&login).await.assert_ok().text();
+            assert!(!answer.contains(SECRET), "{answer}");
+        }
+    }
+    assert!(session_holds(&login, SECRET).await, "the secret waits for its page");
+
+    assert_eq!(page(&app, &login).await.0, SECRET);
+    assert!(!session_holds(&login, SECRET).await, "the page used the secret up");
+
+    for _ in 0..3 {
+        app.get("/unread").with_cookies_from(&login).await.assert_ok();
+        assert_eq!(page(&app, &login).await.0, Value::Null);
+    }
+}
+
+/// Whether the encrypted session in the database holds `text`, which must not be readable there.
+async fn session_holds(session: &TestResponse, text: &str) -> bool {
+    let payload = row(&session.text()).await.expect("the session is stored").payload;
+    assert!(!payload.contains(text), "{payload}");
+
+    crypt::decrypt_string(&payload)
+        .expect("the session is encrypted")
+        .contains(text)
+}
+
+#[laravel::test(app = with_pages)]
+async fn a_message_survives_redirects_but_no_other_page(app: Application) {
+    let login = app.post("/login").await;
+
+    save(&app, &login).await;
+    app.get("/away")
+        .with_cookies_from(&login)
+        .await
+        .assert_redirect_to("/home");
+    assert_eq!(toasts(&app, &login).await, once("Saved."));
+
+    save(&app, &login).await;
+    app.get("/html").with_cookies_from(&login).await.assert_ok();
+    assert_eq!(toasts(&app, &login).await, [Value::Null, Value::Null]);
+}
+
+/// What a visit answers without a page stays Inertia's to decide.
+#[laravel::test(app = with_pages)]
+async fn a_visit_without_a_page_uses_the_message_up(app: Application) {
+    let login = app.post("/login").await;
+    save(&app, &login).await;
+
+    let visit = app.get("/unread").header("x-inertia", "true").with_cookies_from(&login);
+    visit.await;
+
+    assert_eq!(toasts(&app, &login).await, [Value::Null, Value::Null]);
+}
+
+/// The request in the background has read the message, a page shows it, and then the request stores its session.
+#[laravel::test(app = with_pages)]
+async fn a_message_a_page_shows_meanwhile_is_not_shown_again(app: Application) {
+    let login = app.post("/login").await;
+    let changing = app.post("/put").json(json!({ "name": "Taylor" }));
+
+    for background in [app.get("/unread"), changing] {
+        save(&app, &login).await;
+        let held = background.with_cookies_from(&login);
+        let (_, shown) = overlapping(&app, held, page(&app, &login)).await;
+
+        assert_eq!([shown.0, page(&app, &login).await.0], once("Saved."));
+    }
+}
+
+#[laravel::test(app = with_pages)]
+async fn a_message_of_the_request_itself_replaces_the_one_that_waits(app: Application) {
+    let login = app.post("/login").await;
+    save(&app, &login).await;
+
+    app.post("/upload").with_cookies_from(&login).await.assert_ok();
+    app.get("/unread").with_cookies_from(&login).await.assert_ok();
+
+    assert_eq!(toasts(&app, &login).await, once("Uploaded."));
+}
+
+#[laravel::test(app = with_pages)]
+async fn errors_of_a_form_wait_for_the_next_page(app: Application) {
+    let login = app.post("/login").await;
+    app.post("/invalid")
+        .header("referer", "/home")
+        .with_cookies_from(&login)
+        .await
+        .assert_redirect_to("/home");
+
+    for _ in 0..2 {
+        app.get("/unread").with_cookies_from(&login).await.assert_ok();
+    }
+    app.post("/api/nothing").with_cookies_from(&login).await.assert_ok();
+
+    assert_eq!(page(&app, &login).await.1, json!({ "name": "Required." }));
+    assert_eq!(page(&app, &login).await.1, json!({}));
+}
+
+/// The errors an application leaves with Inertia itself.
+#[laravel::test(app = with_pages)]
+async fn errors_left_with_inertia_wait_for_the_next_page(app: Application) {
+    let login = app.post("/login").await;
+    app.post("/refuse").with_cookies_from(&login).await.assert_ok();
+
+    app.get("/unread").with_cookies_from(&login).await.assert_ok();
+
+    assert_eq!(page(&app, &login).await.1, json!({ "name": "Taken." }));
+    assert_eq!(page(&app, &login).await.1, json!({}));
+}
+
+/// The handler of such a request may be the one the value was meant for, or may show it itself.
+#[laravel::test(app = with_pages)]
+async fn other_flash_data_ends_with_the_next_request(app: Application) {
+    let login = app.post("/login").await;
+    let flash = json!({ "status": "Sent." });
+    app.post("/flash")
+        .with_cookies_from(&login)
+        .json(flash)
+        .await
+        .assert_ok();
+
+    app.get("/unread").with_cookies_from(&login).await.assert_ok();
+
+    assert_eq!(stored(&login.text()).await["status"], Value::Null);
+}
+
+/// A value the application stores as `errors` for good isn't flash data, and must not become it.
+#[laravel::test(app = with_pages)]
+async fn a_lasting_value_named_errors_stays(app: Application) {
+    let login = app.post("/login").await;
+    let errors = json!({ "errors": 3 });
+    app.post("/put")
+        .with_cookies_from(&login)
+        .json(errors)
+        .await
+        .assert_ok();
+
+    for path in ["/unread", "/html", "/unread"] {
+        app.get(path).with_cookies_from(&login).await.assert_ok();
+    }
+
+    assert_eq!(stored(&login.text()).await["errors"], 3);
+}
+
+#[laravel::test(app = with_pages)]
+async fn a_message_ends_with_the_session_it_was_left_in(app: Application) {
+    let login = app.post("/login").await;
+    save(&app, &login).await;
+
+    let logout = app.post("/logout").with_cookies_from(&login).await;
+
+    assert!(!stored(&logout.text()).await.to_string().contains("Saved."));
+    assert_eq!(page(&app, &logout).await.0, Value::Null);
+}
+
+#[laravel::test(app = in_memory)]
+async fn another_configured_driver_keeps_the_frameworks_rule(app: Application) {
+    let login = app.post("/login").await;
+    save(&app, &login).await;
+
+    app.get("/unread").with_cookies_from(&login).await.assert_ok();
+
+    assert_eq!(toasts(&app, &login).await, [Value::Null, Value::Null]);
+}

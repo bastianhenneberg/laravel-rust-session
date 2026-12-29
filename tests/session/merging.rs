@@ -99,14 +99,22 @@ async fn an_inertia_message_left_while_a_page_shows_the_one_before_is_shown_next
         .json(json!({ "inertia.flash_data": "First", "inertia.errors": "Required" }))
         .await;
 
-    let page = app.get("/page").with_cookies_from(&session);
+    let page = app.get("/page").header("x-inertia", "true").with_cookies_from(&session);
     let second = put(&app, &session, json!({ "inertia.flash_data": "Second" }));
     let (page, _) = overlapping(&app, page, second).await;
     page.assert_json(json!({ "message": "First", "errors": "Required" }));
 
-    let next = app.get("/page").with_cookies_from(&session).await;
+    let next = app
+        .get("/page")
+        .header("x-inertia", "true")
+        .with_cookies_from(&session)
+        .await;
     next.assert_json(json!({ "message": "Second", "errors": null }));
-    let last = app.get("/page").with_cookies_from(&session).await;
+    let last = app
+        .get("/page")
+        .header("x-inertia", "true")
+        .with_cookies_from(&session)
+        .await;
     last.assert_json(json!({ "message": null, "errors": null }));
 }
 

@@ -25,6 +25,8 @@ Treiber gilt:
   Zeile gelten sofort, auch für Anfragen, die gerade laufen.
 - **Eine späte Antwort meldet niemanden ab.** Endet eine Anfrage, nachdem der Browser beim Anmelden oder Bestätigen des
   Passworts eine neue Sitzungs-ID bekommen hat, setzt ihre Antwort das Cookie nicht auf die alte zurück.
+- **Eine Meldung wartet auf ihre Seite.** Eine Anfrage im Hintergrund, die ohne Seite antwortet, verbraucht nicht mehr,
+  was Inertia oder eine fehlgeschlagene Prüfung für die nächste Seite abgelegt hat.
 - **Wer angemeldet ist, wird nie gemischt**: Konto und Fingerabdruck des Passworts kommen ganz aus einer Anfrage.
 - **Keine Abfrage mehr** als beim Treiber des Frameworks, eine zum Lesen und eine zum Ablegen, solange nicht zwei
   Änderungen aufeinandertreffen oder die Sitzung inzwischen beendet ist.

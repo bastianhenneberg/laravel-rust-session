@@ -32,6 +32,7 @@ laravel-rust = { version = "0.7.0", default-features = false, features = [
     "database-postgres",
     "database-mysql",
     "database-sqlite",
+    "inertia",
 ] }
 # These come with the framework already: serde (MIT/Apache-2.0) names what an account's ID can do, tokio's (MIT) Notify
 # holds a request while another one runs, uuid (MIT/Apache-2.0) is one kind of account ID.
